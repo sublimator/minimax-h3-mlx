@@ -1,23 +1,18 @@
 <!--
 rendered_from: porting-hyperflow.md.j2
-rendered_at: 2026-11-18T15:07:17Z
+rendered_at: 2026-11-27T09:52:43Z
 branch: main
-commit: 2bc9db8
-commit_message: fix: train: encode an example listed twice only once
+commit: 4fbf980
+commit_message: feat: sol-attn, pdd, turbo, prompt tool, audio refs and latentsync
 -->
 
 ---
 
-<sub>Last updated: 2026-11-18 | branch: main | commit: 2bc9db8 (fix: train: encode an example listed twice only once)</sub>
+<sub>Last updated: 2026-11-27 | branch: main | commit: 4fbf980 (feat: sol-attn, pdd, turbo, prompt tool, audio refs and latentsync)</sub>
 
 ---
 
 # Porting HyperFlow to MLX: Video Rebirth's loader → `h3mlx`
-
-<sub>Revision 3: after a review, memory and speed in §7 were measured and qualified, the seed probe committed, the
-provenance files saved, and read_header and the run script's file check linked. Revision 2: a review found that the plan
-step skipped the key and shape checks, LoRAs on unwired linears were accepted, and an explicit empty grid fell back to
-the default. All fixed; §1, §3, §7 and §8 updated.</sub>
 
 HyperFlow is Video Rebirth's LoRA for MiniMax H3. It brings the base model's 49 transformer calls per clip down to
 **8**. Video Rebirth describe it as data-free flow self-distillation: the base model was the teacher. This guide maps
@@ -38,16 +33,16 @@ The manifest and both revisions' `transformer_ref` file listings are release fix
 `test_provenance_files_back_the_constants` ties the run script's sha256 and the base revision to them.
 
 **Read, not run.** Their package was read, not executed here. The torch oracle in
-the tests is therefore diffusers 0.42.1 and PEFT 0.21.2 doing the injection their `_load_into` does, plus two short
-torch transcriptions of their code: `TwoTimeEmbedder.forward` and `build_row_time_pairs` (§8). A reviewer should
-compare those transcriptions against the originals extracted below.
+the tests is therefore diffusers (main at `d3d8af89`, whose H3 code is the 0.42.1 the extracts quote, plus additions
+the default path doesn't use; main guide header) and PEFT 0.21.2 doing the injection their `_load_into` does, plus two short
+torch transcriptions of their code: `TwoTimeEmbedder.forward` and `build_row_time_pairs` (§8). The corresponding upstream functions are shown below.
 
 **What HyperFlow changes, and nothing else** (their README, "How it works", checked against the code):
 
 | piece | official MiniMax H3 | with HyperFlow |
 | --- | --- | --- |
 | block and refiner linears (`to_q`, `to_k`, `to_v`, `to_out.0`, `ff.net.0.proj`, `ff.net.2`) | base weight | base + LoRA (rank 256, alpha 256) |
-| time embedding | `time_embedder(time_proj(t))` | blend of `time_embedder` at `t` and a LoRA'd copy at the step's endpoint `r`, gate 0.25 |
+| time embedding | `time_embedder(time_proj(t))` | blend of a LoRA'd `time_embedder` at `t` and a separately LoRA'd copy at the step's endpoint `r` (rank 256, alpha 256), gate 0.25 |
 | sigma grid | `linspace(1, 0, 50)`, shifted: 49 calls | a fixed 9-point raw grid from the file, shifted the same way: 8 calls |
 | per-row timesteps | distinct `t` | distinct `(t, r)` pairs; conditioning rows keep `r = t` |
 | `adaln_proj`, packing, text encoder, VAEs, Euler update, noise | — | unchanged |
@@ -145,7 +140,7 @@ Two header details:
 - **`compatible_subfolders`.** Stricter than theirs, on purpose: ours refuses a file that lists subfolders not
   including `transformer_ref`. Their loader parses the field but never reads it.
 
-📍 [`src/h3mlx/hyperflow.py:53-78`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/hyperflow.py#L53-L78)
+📍 [`src/h3mlx/hyperflow.py:53-78`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/hyperflow.py#L53-L78)
 ```python
   53     @classmethod
   54     def from_header(cls, md: dict | None) -> "HyperFlowMeta":
@@ -174,7 +169,7 @@ Two header details:
   77             compatible_subfolders=lst("compatible_subfolders", str) or (), raw=md,
   78         )
 ```
-📍 [`src/h3mlx/hyperflow.py:93-104`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/hyperflow.py#L93-L104)
+📍 [`src/h3mlx/hyperflow.py:93-104`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/hyperflow.py#L93-L104)
 ```python
   93 def plan_from_keys(keys) -> dict:
   94     """{module: {"A": key, "B": key}} in the file's own (public) module names; anything else is an error."""
@@ -189,13 +184,13 @@ Two header details:
  103         raise ValueError(f"modules with only one of lora_A / lora_B: {incomplete[:8]}")
  104     return plan
 ```
-📍 [`src/h3mlx/hyperflow.py:128-130`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/hyperflow.py#L128-L130)
+📍 [`src/h3mlx/hyperflow.py:128-130`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/hyperflow.py#L128-L130)
 ```python
  128 def _base_name(module: str) -> str:
  129     """The transformer Linear a module's LoRA sits on: the endpoint embedder is a copy of `time_embedder`."""
  130     return BASE_TIME + module[len(ENDPOINT):] if module.startswith(ENDPOINT) else module
 ```
-📍 [`src/h3mlx/hyperflow.py:110-125`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/hyperflow.py#L110-L125)
+📍 [`src/h3mlx/hyperflow.py:110-125`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/hyperflow.py#L110-L125)
 ```python
  110 def wired_shapes(cfg: dict) -> dict:
  111     """{module: (out, in)} for the Linears a HyperFlow file may put a LoRA on: the six matrices of each block and
@@ -214,7 +209,7 @@ Two header details:
  124         out.update({prefix + k: v for k, v in te.items()})
  125     return out
 ```
-📍 [`src/h3mlx/hyperflow.py:133-166`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/hyperflow.py#L133-L166)
+📍 [`src/h3mlx/hyperflow.py:133-166`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/hyperflow.py#L133-L166)
 ```python
  133 def check_plan(plan: dict, shapes: dict, base_shapes: dict, meta: HyperFlowMeta, wired=None) -> int:
  134     """Every LoRA lands on a Linear weight of the right shape, one rank throughout, scaling 1. `shapes` maps the file's
@@ -251,7 +246,7 @@ Two header details:
  165         raise NotImplementedError(f"LoRA scaling alpha/rank = {meta.lora_alpha}/{rank} != 1 (ops.plinear assumes 1)")
  166     return rank
 ```
-📍 [`src/h3mlx/hyperflow.py:194-201`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/hyperflow.py#L194-L201)
+📍 [`src/h3mlx/hyperflow.py:194-201`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/hyperflow.py#L194-L201)
 ```python
  194 def check_file(meta: HyperFlowMeta, shapes: dict, cfg: dict, subfolder: str = "transformer_ref") -> int:
  195     """Everything `attach` checks, from the header alone against the transformer's config (no tensor data, no base
@@ -427,7 +422,7 @@ alpha/rank isn't exactly 1, and multiplying by 1.0 is exact. (`plinear` multipli
 `lora_scaling` entry, which the general adapter loader adds for other scalings: `docs/porting-lora-training.md`, §1.1.
 `hyperflow.attach` never adds one.)
 
-📍 [`src/h3mlx/ops.py:108-146`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/ops.py#L108-L146)
+📍 [`src/h3mlx/ops.py:108-146`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/ops.py#L108-L146)
 ```python
  108 def plinear(x: mx.array, p: dict, name: str, bias: bool = False) -> mx.array:
  109     """The Linear `name` of state dict `p`, plus its LoRA when `name.lora_A.weight` / `name.lora_B.weight` are present.
@@ -479,7 +474,7 @@ alpha/rank isn't exactly 1, and multiplying by 1.0 is exact. (`plinear` multipli
 
 `load` reads the file lazily with `mx.load`, like the transformer.
 
-📍 [`src/h3mlx/hyperflow.py:169-185`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/hyperflow.py#L169-L185)
+📍 [`src/h3mlx/hyperflow.py:169-185`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/hyperflow.py#L169-L185)
 ```python
  169 def attach(params: dict, cfg: dict, tensors: dict, meta: HyperFlowMeta, subfolder: str = "transformer_ref"):
  170     """Return (params, cfg) with HyperFlow attached; the inputs are not modified. Adapter tensors are cast to their
@@ -499,7 +494,7 @@ alpha/rank isn't exactly 1, and multiplying by 1.0 is exact. (`plinear` multipli
  184         out[module + ".lora_B.weight"] = tensors[keys["B"]].astype(dtype)
  185     return out, {**cfg, "hyperflow_gate": float(meta.gate)}
 ```
-📍 [`src/h3mlx/hyperflow.py:204-210`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/hyperflow.py#L204-L210)
+📍 [`src/h3mlx/hyperflow.py:204-210`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/hyperflow.py#L204-L210)
 ```python
  204 def read_header(path) -> tuple[HyperFlowMeta, dict]:
  205     """(meta, {key: shape}) from the safetensors header alone, no tensor data."""
@@ -509,7 +504,7 @@ alpha/rank isn't exactly 1, and multiplying by 1.0 is exact. (`plinear` multipli
  209     md = header.pop("__metadata__", None)
  210     return HyperFlowMeta.from_header(md), {k: tuple(v["shape"]) for k, v in header.items()}
 ```
-📍 [`src/h3mlx/hyperflow.py:213-219`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/hyperflow.py#L213-L219)
+📍 [`src/h3mlx/hyperflow.py:213-219`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/hyperflow.py#L213-L219)
 ```python
  213 def load(path, params: dict, cfg: dict, subfolder: str = "transformer_ref"):
  214     """Load a HyperFlow .safetensors onto our transformer params: (params, cfg, meta)."""
@@ -520,8 +515,8 @@ alpha/rank isn't exactly 1, and multiplying by 1.0 is exact. (`plinear` multipli
  219     return params, cfg, meta
 ```
 
-The attention, feed-forward and timestep ops now call `plinear` by name instead of `linear`. Without LoRA keys the
-result is the same `linear` call as before, so the base model's tests still pin the base path (213 tests pass).
+Every `Linear` of the transformer now calls `plinear` by name instead of `linear` (§1). Without LoRA keys the result
+is the same `linear` call as before, so the base model's tests still pin the base path.
 
 **Not ported.** These are left out:
 
@@ -588,7 +583,7 @@ Ours is one function. It refuses the mismatch in both directions: HyperFlow weig
 without HyperFlow weights. Like their wrapper, it also refuses an endpoint count that differs from the distinct
 timestep count (MLX would otherwise broadcast a length-1 array silently).
 
-📍 [`src/h3mlx/ops.py:306-320`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/ops.py#L306-L320)
+📍 [`src/h3mlx/ops.py:306-320`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/ops.py#L306-L320)
 ```python
  306 def two_time_embedding(t: mx.array, r: mx.array | None, p: dict, cfg: dict) -> mx.array:
  307     """The DiT's timestep embedding; with HyperFlow loaded, HyperFlow's TwoTimeEmbedder: the step's start t and its
@@ -608,25 +603,27 @@ timestep count (MLX would otherwise broadcast a length-1 array silently).
 ```
 
 `dit_forward` takes `endpoint` aligned with its distinct `timestep` values. The AdaLN rows are unchanged
-(`timestep_indices * 3 + modality_tag`); each distinct timestep is now a distinct `(t, r)` pair.
+(`timestep_indices * 3 + modality_tag`); each distinct timestep is now a distinct `(t, r)` pair. (The extract's
+`attend_for` is sparse attention's hook, unrelated to HyperFlow and dense unless passed.)
 
-📍 [`src/h3mlx/ops.py:536-550`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/ops.py#L536-L550)
+📍 [`src/h3mlx/ops.py:538-553`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/ops.py#L538-L553)
 ```python
- 536     mx.eval(x)  # projections + refiner + scatter as their own graph, before the first block
- 537     if cache is None:
- 538         temb = two_time_embedding(timestep, endpoint, p, cfg)
- 539         t_rows = timestep_indices
- 540     else:
- 541         if endpoint is not None or "endpoint_time_embedder.linear_1.weight" in p:
- 542             raise NotImplementedError("ModulationCache is keyed by t alone; HyperFlow's tables depend on (t, r)")
- 543         temb = None
- 544         call_blocks, call_out = cache.call(timestep)  # this call's own tables: the same rows as computing them here
- 545         t_rows = timestep_indices
- 546     adaln_indices = t_rows * MODALITY_NUM + token_tags
- 547     for i in range(cfg["num_layers"]):
- 548         x = dit_block(x, temb, adaln_indices, rotary, _sub(p, f"transformer_blocks.{i}."), heads, hidden, eps, qk_eps,
- 549                       modulation=None if cache is None else call_blocks[i])
- 550         mx.eval(x)  # one block's graph at a time: bounds activation memory at 20-50k rows
+ 538     mx.eval(x)  # projections + refiner + scatter as their own graph, before the first block
+ 539     if cache is None:
+ 540         temb = two_time_embedding(timestep, endpoint, p, cfg)
+ 541         t_rows = timestep_indices
+ 542     else:
+ 543         if endpoint is not None or "endpoint_time_embedder.linear_1.weight" in p:
+ 544             raise NotImplementedError("ModulationCache is keyed by t alone; HyperFlow's tables depend on (t, r)")
+ 545         temb = None
+ 546         call_blocks, call_out = cache.call(timestep)  # this call's own tables: the same rows as computing them here
+ 547         t_rows = timestep_indices
+ 548     adaln_indices = t_rows * MODALITY_NUM + token_tags
+ 549     for i in range(cfg["num_layers"]):
+ 550         x = dit_block(x, temb, adaln_indices, rotary, _sub(p, f"transformer_blocks.{i}."), heads, hidden, eps, qk_eps,
+ 551                       modulation=None if cache is None else call_blocks[i],
+ 552                       attend=attention if attend_for is None else attend_for(i))
+ 553         mx.eval(x)  # one block's graph at a time: bounds activation memory at 20-50k rows
 ```
 
 The modulation cache (main guide, §2.6) is keyed by `t` alone. With HyperFlow the tables depend on `(t, r)`, so
@@ -740,7 +737,7 @@ Ours does the same arithmetic in numpy float32. The scalars 12, 11, 3, 2 and 1 a
 a single IEEE float32 operation on both sides, so the result is bit-identical. `test_grid_matches_diffusers_scheduler`
 checks it against torch's formula and against the scheduler's installed `sigmas` and `timesteps`, for both shifts.
 
-📍 [`src/h3mlx/denoise.py:20-28`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/denoise.py#L20-L28)
+📍 [`src/h3mlx/denoise.py:20-28`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/denoise.py#L20-L28)
 ```python
   20 def shift_grid(raw, shift: float) -> np.ndarray:
   21     """A raw sigma grid through the exponential shift, `s * sigma / (1 + (s - 1) * sigma)` in float32: HyperFlow's
@@ -752,7 +749,7 @@ checks it against torch's formula and against the scheduler's installed `sigmas`
   27         raise ValueError(f"a sigma grid must be strictly decreasing from at most 1.0 to exactly 0.0, got {base.tolist()}")
   28     return (np.float32(shift) * base / (np.float32(1.0) + np.float32(shift - 1.0) * base)).astype(np.float32)
 ```
-📍 [`src/h3mlx/denoise.py:31-60`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/denoise.py#L31-L60)
+📍 [`src/h3mlx/denoise.py:31-60`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/denoise.py#L31-L60)
 ```python
   31 @dataclass
   32 class Schedules:
@@ -789,7 +786,7 @@ checks it against torch's formula and against the scheduler's installed `sigmas`
 The shifts come from the pipeline (the release's schedulers: 12 and 3), not from the file. Theirs warns when the file
 was trained with different ones (`_check_shifts`), and `HyperFlowMeta.schedules` warns the same way.
 
-📍 [`src/h3mlx/hyperflow.py:84-90`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/hyperflow.py#L84-L90)
+📍 [`src/h3mlx/hyperflow.py:84-90`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/hyperflow.py#L84-L90)
 ```python
   84     def schedules(self, video_shift: float = 12.0, audio_shift: float = 3.0) -> Schedules:
   85         """The file's grid through the pipeline's shifts (the release's 12 / 3); warns if the file was trained with
@@ -871,7 +868,7 @@ The pairs are reduced with `torch.unique(dim=0, sorted=True)`, which sorts them 
 Ours writes the rows in the same order (later writes win, as theirs), and `np.unique(axis=0)` sorts the same
 lexicographic way.
 
-📍 [`src/h3mlx/denoise.py:80-94`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/denoise.py#L80-L94)
+📍 [`src/h3mlx/denoise.py:80-94`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/denoise.py#L80-L94)
 ```python
   80 def row_time_pairs(layout: Layout, video_t: float, video_r: float, audio_t: float, audio_r: float,
   81                    cond_video_t: float, cond_audio_t: float):
@@ -1022,9 +1019,11 @@ loop denoiser hands each step's endpoints to the wrapper for that one forward.
 ```
 
 Ours builds the pairs per step inside `denoise` when `schedules.two_time` is set, and passes `endpoint` to
-`dit_forward`. Everything else in the loop, the Euler update included, is the official one from the main guide.
+`dit_forward`. Everything else in the loop, the Euler update included, is the official one from the main guide. (The
+loop's `attention=` hook is sparse attention's and `heads=` is PDD's, both independent of HyperFlow:
+`docs/porting-sol-attn.md` §8 and `docs/porting-pdd.md` §5. HyperFlow's own Sol-Attn recipe is mapped in the former.)
 
-📍 [`src/h3mlx/denoise.py:97-146`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/denoise.py#L97-L146)
+📍 [`src/h3mlx/denoise.py:97-166`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/denoise.py#L97-L166)
 ```python
   97 def denoise(
   98     params: dict,
@@ -1037,45 +1036,65 @@ Ours builds the pairs per step inside `denoise` when `schedules.two_time` is set
  105     on_step=None,
  106     cache: "ops.ModulationCache | None" = None,
  107     check_finite: bool = False,
- 108 ):
- 109     """video_rows (n_video, patch_dim) with conditioning rows first; audio_rows (n_audio, audio_ch) with reference rows
- 110     first; prompt_embeds (1, n_text, text_dim). Returns the final (video_rows, audio_rows). With `cache`
- 111     (`ops.ModulationCache` built from `schedule_calls`), the AdaLN projections are not evaluated per step."""
- 112     lay = {
- 113         "token_tags": mx.array(layout.token_tags),
- 114         "position_ids": mx.array(layout.position_ids.astype(np.float32)),
- 115         "video_indices": mx.array(layout.video_indices),
- 116         "audio_indices": mx.array(layout.audio_indices),
- 117         "text_indices": mx.array(layout.text_indices),
- 118     }
- 119     ncv, nca = layout.num_condition_video_rows, layout.num_condition_audio_rows
- 120     vts, ats = schedules.video_timesteps, schedules.audio_timesteps
- 121     for i, (t, ta) in enumerate(zip(vts, ats)):
- 122         cond_t = max(float(t), KEYFRAME_NOISE_AUG)
- 123         if schedules.two_time:
- 124             uniq, ends, inv = row_time_pairs(layout, float(t), float(schedules.video_endpoints[i]), float(ta),
- 125                                              float(schedules.audio_endpoints[i]), cond_t, 1.0)
- 126             endpoint = mx.array(ends)
- 127         else:
- 128             uniq, inv = row_timesteps(layout, float(t), float(ta), cond_t, 1.0)
- 129             endpoint = None
- 130         v_pred, a_pred = ops.dit_forward(
- 131             params, cfg, video_rows[None], audio_rows[None], prompt_embeds, mx.array(uniq), mx.array(inv), **lay,
- 132             cache=cache, endpoint=endpoint,
- 133         )
- 134         new_v = ops.flow_step(v_pred[0, ncv:].astype(mx.float32), float(t), video_rows[ncv:],
- 135                               float(schedules.video_sigmas[i]), float(schedules.video_sigmas[i + 1]))
- 136         new_a = ops.flow_step(a_pred[0, nca:].astype(mx.float32), float(ta), audio_rows[nca:],
- 137                               float(schedules.audio_sigmas[i]), float(schedules.audio_sigmas[i + 1]))
- 138         video_rows = mx.concatenate([video_rows[:ncv], new_v]) if ncv else new_v
- 139         audio_rows = mx.concatenate([audio_rows[:nca], new_a]) if nca else new_a
- 140         mx.eval(video_rows, audio_rows)
- 141         if check_finite:
- 142             assert_finite(f"step {i} video rows", video_rows)
- 143             assert_finite(f"step {i} audio rows", audio_rows)
- 144         if on_step:
- 145             on_step(i, t)
- 146     return video_rows, audio_rows
+ 108     attention=None,
+ 109     heads=None,
+ 110 ):
+ 111     """video_rows (n_video, patch_dim) with conditioning rows first; audio_rows (n_audio, audio_ch) with reference rows
+ 112     first; prompt_embeds (1, n_text, text_dim). Returns the final (video_rows, audio_rows). With `cache`
+ 113     (`ops.ModulationCache` built from `schedule_calls`), the AdaLN projections are not evaluated per step. With
+ 114     `attention` (e.g. `sparse.H3SparseAttention`), each call starts with `attention.begin_call(i, calls, layout)`,
+ 115     which returns the per-block attention `dit_forward` uses. With `heads` (`pdd.Heads`), each call starts with
+ 116     `heads.begin_call(i, params)`, which writes that call's fused output heads into `params`."""
+ 117     lay = {
+ 118         "token_tags": mx.array(layout.token_tags),
+ 119         "position_ids": mx.array(layout.position_ids.astype(np.float32)),
+ 120         "video_indices": mx.array(layout.video_indices),
+ 121         "audio_indices": mx.array(layout.audio_indices),
+ 122         "text_indices": mx.array(layout.text_indices),
+ 123     }
+ 124     ncv, nca = layout.num_condition_video_rows, layout.num_condition_audio_rows
+ 125     vts, ats = schedules.video_timesteps, schedules.audio_timesteps
+ 126     has_pdd = "proj_out.pdd_weight" in params
+ 127     if heads is None and has_pdd:
+ 128         raise ValueError("these weights carry PDD's parallel heads: pass the `heads` pdd.load returned")
+ 129     if heads is not None:
+ 130         if not has_pdd:
+ 131             raise ValueError("`heads` without PDD weights: attach the file with pdd.load / pdd.attach")
+ 132         if len(vts) != heads.meta.nfe:
+ 133             raise ValueError(f"PDD runs {heads.meta.nfe} calls; this schedule has {len(vts)} "
+ 134                              f"(build it with meta.schedules())")
+ 135         params = dict(params)  # each call's fused heads go into this copy, not the caller's weights
+ 136     for i, (t, ta) in enumerate(zip(vts, ats)):
+ 137         cond_t = max(float(t), KEYFRAME_NOISE_AUG)
+ 138         if schedules.two_time:
+ 139             uniq, ends, inv = row_time_pairs(layout, float(t), float(schedules.video_endpoints[i]), float(ta),
+ 140                                              float(schedules.audio_endpoints[i]), cond_t, 1.0)
+ 141             endpoint = mx.array(ends)
+ 142         else:
+ 143             uniq, inv = row_timesteps(layout, float(t), float(ta), cond_t, 1.0)
+ 144             endpoint = None
+ 145         if heads is not None:  # PDD: this call's fused output heads
+ 146             heads.begin_call(i, params)
+ 147         #@@start sparse-hook
+ 148         attend_for = None if attention is None else attention.begin_call(i, len(vts), layout)
+ 149         v_pred, a_pred = ops.dit_forward(
+ 150             params, cfg, video_rows[None], audio_rows[None], prompt_embeds, mx.array(uniq), mx.array(inv), **lay,
+ 151             cache=cache, endpoint=endpoint, attend_for=attend_for,
+ 152         )
+ 153         #@@end sparse-hook
+ 154         new_v = ops.flow_step(v_pred[0, ncv:].astype(mx.float32), float(t), video_rows[ncv:],
+ 155                               float(schedules.video_sigmas[i]), float(schedules.video_sigmas[i + 1]))
+ 156         new_a = ops.flow_step(a_pred[0, nca:].astype(mx.float32), float(ta), audio_rows[nca:],
+ 157                               float(schedules.audio_sigmas[i]), float(schedules.audio_sigmas[i + 1]))
+ 158         video_rows = mx.concatenate([video_rows[:ncv], new_v]) if ncv else new_v
+ 159         audio_rows = mx.concatenate([audio_rows[:nca], new_a]) if nca else new_a
+ 160         mx.eval(video_rows, audio_rows)
+ 161         if check_finite:
+ 162             assert_finite(f"step {i} video rows", video_rows)
+ 163             assert_finite(f"step {i} audio rows", audio_rows)
+ 164         if on_step:
+ 165             on_step(i, t)
+ 166     return video_rows, audio_rows
 ```
 
 `test_denoise_two_time_matches` runs 8 calls on a tiny model over a ref2va layout. The torch side is:
@@ -1089,7 +1108,8 @@ Results: video and audio agree within 5e-4, the conditioning rows are untouched,
 ## 7. The run script
 
 `--hyperflow <file>` selects the file's grid and refuses `--steps`; their pipeline also raises on a different step
-count. The file is checked three times:
+count. It also refuses `--pdd` and `--turbo` beside it, and with `--sparse` it keeps the first 2 of its 8 calls dense
+unless `--sparse-dense-steps` says otherwise. The file is checked three times:
 
 - **Header metadata:** parsed right after the arguments, before anything loads.
 - **The whole header (`check_file`):** keys, wiring, shapes against `transformer_ref`'s config, rank, scaling, subfolder
@@ -1101,67 +1121,88 @@ count. The file is checked three times:
 `plan` records the file's version, gate, rank, grid and base revision, and counts `grid_points` and `model_calls`
 from the schedule actually used. The TFLOP/s in each step event adds the LoRA's matmuls:
 
-📍 [`scripts/run_ref2va.py:73-77`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/scripts/run_ref2va.py#L73-L77)
+📍 [`scripts/run_ref2va.py:80-85`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/scripts/run_ref2va.py#L80-L85)
 ```python
-  73 def lora_tflop_per_call(rows: int, cfg: dict, rank: int) -> float:
-  74     """HyperFlow's unmerged LoRA on q, k, v, out, ff in, ff out: 2 * S * rank * (in + out) each, per block."""
-  75     h, inner, ffn = cfg["hidden_size"], cfg["num_attention_heads"] * cfg["attention_head_dim"], cfg["ffn_dim"]
-  76     per_block = 2 * rows * rank * (4 * (h + inner) + (h + 2 * ffn) + (ffn + h))
-  77     return per_block * cfg["num_layers"] / 1e12
+  80 def lora_tflop_per_call(rows: int, cfg: dict, rank: int) -> float:
+  81     """An unmerged LoRA on each block's q, k, v, out, ff in, ff out: 2 * S * rank * (in + out) each, per block
+  82     (HyperFlow's targets; PDD's AdaLN and token-refiner adapters run on a few rows and are left out)."""
+  83     h, inner, ffn = cfg["hidden_size"], cfg["num_attention_heads"] * cfg["attention_head_dim"], cfg["ffn_dim"]
+  84     per_block = 2 * rows * rank * (4 * (h + inner) + (h + 2 * ffn) + (ffn + h))
+  85     return per_block * cfg["num_layers"] / 1e12
 ```
-📍 [`scripts/run_ref2va.py:183-190`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/scripts/run_ref2va.py#L183-L190)
+📍 [`scripts/run_ref2va.py:204-211`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/scripts/run_ref2va.py#L204-L211)
 ```python
- 183 def load_weights(c: Components, weights: Path, hyperflow_path: Path | None = None):
- 184     """Attach the weights lazily (mx.load reads data on first use). The audio VAE is small and loaded eagerly. With
- 185     `hyperflow_path`, the LoRA is attached to transformer_ref's params (2.8 GB more, read on first use too)."""
- 186     c.vae, _, _ = load.load_vae(weights / "vae")
- 187     c.audio_vae, _, _ = load.load_audio_vae(weights / "audio_vae")
- 188     c.dit_params, _ = load.load_transformer(weights / "transformer_ref")
- 189     if hyperflow_path is not None:
- 190         c.dit_params, c.dit_cfg, _ = hyperflow.load(hyperflow_path, c.dit_params, c.dit_cfg, "transformer_ref")
+ 204 def load_weights(c: Components, weights: Path, hyperflow_path: Path | None = None):
+ 205     """Attach the weights lazily (mx.load reads data on first use). The audio VAE is small and loaded eagerly. With
+ 206     `hyperflow_path`, the LoRA is attached to transformer_ref's params (2.8 GB more, read on first use too)."""
+ 207     c.vae, _, _ = load.load_vae(weights / "vae")
+ 208     c.audio_vae, _, _ = load.load_audio_vae(weights / "audio_vae")
+ 209     c.dit_params, _ = load.load_transformer(weights / "transformer_ref")
+ 210     if hyperflow_path is not None:
+ 211         c.dit_params, c.dit_cfg, _ = hyperflow.load(hyperflow_path, c.dit_params, c.dit_cfg, "transformer_ref")
 ```
-📍 [`scripts/run_ref2va.py:193-219`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/scripts/run_ref2va.py#L193-L219)
+📍 [`scripts/run_ref2va.py:214-260`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/scripts/run_ref2va.py#L214-L260)
 ```python
- 193 def plan(c: Components, prompt: str, image: Image.Image, args) -> dict:
- 194     """Everything up to the layout, without the models: sizes the run would use."""
- 195     h, w, n, refs = setup(c, [ImageRef(image)], args.height, args.width, args.frames)
- 196     vision, ic, vc, vts = vision_features(c, refs)
- 197     ids, tags = build_presentation(c.tokenizer, prompt, [Ref(r.kind, r.has_audio) for r in refs], ic, vc, vts)
- 198     ratio = c.vae.cfg.spatial_ratio
- 199     ref_shapes = [(1, r.image.size[1] // ratio, r.image.size[0] // ratio) for r in refs]
- 200     lf, lh, lw = R.video_latent_num_frames(n), h // ratio, w // ratio
- 201     na = R.audio_latent_num_frames(n)
- 202     layout = build_ref2va_packed_sequence(np.asarray(tags), [Ref(r.kind, r.has_audio) for r in refs], ref_shapes, [],
- 203                                           lf, lh, lw, na, tuple(c.dit_cfg["patch_size"]), 2)
- 204     if args.hyperflow:
- 205         meta, shapes = hyperflow.read_header(args.hyperflow)
- 206         sch = meta.schedules()
- 207     else:
- 208         sch = Schedules.make(args.steps)
- 209     extra = {}
- 210     if args.hyperflow:
- 211         rank = hyperflow.check_file(meta, shapes, c.dit_cfg, "transformer_ref")  # before the hash and any weights
- 212         extra["hyperflow"] = {"file": str(args.hyperflow), "version": meta.version, "gate": meta.gate,
- 213                               "rank": rank, "sigmas": list(meta.sigmas),
- 214                               "base_model_revision": meta.base_model_revision}
- 215     return {**extra, "height": h, "width": w, "frames": n, "seconds": round(n / R.FPS, 3), "latent_frames": lf,
- 216             "reference_size": list(refs[0].image.size), "text_rows": len(ids), "vision_tokens": int(sum(ic)),
- 217             "reference_video_rows": layout.num_condition_video_rows, "target_audio_rows": na * 2,
- 218             "sequence_rows": int(layout.position_ids.shape[0]), "grid_points": int(len(sch.video_sigmas)),
- 219             "model_calls": int(len(sch.video_timesteps))}
+ 214 def plan(c: Components, prompt: str, references: list, args) -> dict:
+ 215     """Everything up to the layout, without the models: sizes the run would use."""
+ 216     h, w, n, refs = setup(c, references, args.height, args.width, args.frames)
+ 217     vision, ic, vc, vts = vision_features(c, refs)
+ 218     ids, tags = build_presentation(c.tokenizer, prompt, [Ref(r.kind, r.has_audio) for r in refs], ic, vc, vts)
+ 219     ratio = c.vae.cfg.spatial_ratio
+ 220     images = [r for r in refs if r.kind == "image"]
+ 221     ref_shapes = [(1, r.image.size[1] // ratio, r.image.size[0] // ratio) for r in images]
+ 222     # each audio reference: ceil(samples / hop) latents per channel, two channels (encode_mean right-pads to the hop)
+ 223     audio_rows = [2 * math.ceil(r.audio.shape[1] / c.extra["audio_hop"]) for r in refs if r.has_audio]
+ 224     lf, lh, lw = R.video_latent_num_frames(n), h // ratio, w // ratio
+ 225     na = R.audio_latent_num_frames(n)
+ 226     layout = build_ref2va_packed_sequence(np.asarray(tags), [Ref(r.kind, r.has_audio) for r in refs], ref_shapes,
+ 227                                           audio_rows, lf, lh, lw, na, tuple(c.dit_cfg["patch_size"]), 2)
+ 228     if args.pdd:
+ 229         pmeta, pshapes = pdd.read_header(args.pdd)
+ 230         modules, heads = pdd.plan_from_keys(pshapes, pmeta)
+ 231         pdd.check(modules, heads, pshapes, pmeta, c.dit_cfg)  # before the hash and any weights
+ 232     if args.hyperflow:
+ 233         meta, shapes = hyperflow.read_header(args.hyperflow)
+ 234         sch = meta.schedules()
+ 235     elif args.turbo:
+ 236         sch = turbo.schedules(args.steps - 1, *args.turbo_shifts)
+ 237     else:
+ 238         sch = Schedules.make(args.steps)
+ 239     extra = {}
+ 240     if args.turbo:
+ 241         adapter = turbo.load(args.turbo, c.dit_cfg, args.turbo_alpha)  # before the hash and any weights (lazy)
+ 242         ranks = sorted({adapter.rank(m) for m in adapter.modules})
+ 243         extra["turbo"] = {"file": str(args.turbo), "known_release": turbo.release(args.turbo) is not None,
+ 244                           "nfe": args.steps - 1, "shifts": list(args.turbo_shifts), "ranks": ranks,
+ 245                           "alphas": sorted(set(adapter.alpha.values())), "lora_modules": len(adapter.modules),
+ 246                           "reference_resize": args.ref_resize}
+ 247     if args.pdd:
+ 248         extra["pdd"] = {"file": str(args.pdd), "num_steps": pmeta.num_steps, "block_size": pmeta.block_size,
+ 249                         "nfe": pmeta.nfe, "rank": pmeta.rank, "alpha": pmeta.alpha, "lora_modules": len(modules)}
+ 250     if args.hyperflow:
+ 251         rank = hyperflow.check_file(meta, shapes, c.dit_cfg, "transformer_ref")  # before the hash and any weights
+ 252         extra["hyperflow"] = {"file": str(args.hyperflow), "version": meta.version, "gate": meta.gate,
+ 253                               "rank": rank, "sigmas": list(meta.sigmas),
+ 254                               "base_model_revision": meta.base_model_revision}
+ 255     return {**extra, "height": h, "width": w, "frames": n, "seconds": round(n / R.FPS, 3), "latent_frames": lf,
+ 256             "reference_size": list(images[0].image.size), "text_rows": len(ids), "vision_tokens": int(sum(ic)),
+ 257             "reference_video_rows": layout.num_condition_video_rows,
+ 258             "reference_audio_rows": layout.num_condition_audio_rows, "target_audio_rows": na * 2,
+ 259             "sequence_rows": int(layout.position_ids.shape[0]), "grid_points": int(len(sch.video_sigmas)),
+ 260             "model_calls": int(len(sch.video_timesteps))}
 ```
-📍 [`scripts/run_ref2va.py:312-318`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/scripts/run_ref2va.py#L312-L318)
+📍 [`scripts/run_ref2va.py:427-433`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/scripts/run_ref2va.py#L427-L433)
 ```python
- 312         if args.hyperflow and not args.decode_from:  # a re-decode never reads the adapter
- 313             hf = args.hyperflow
- 314             got = sha256(hf)
- 315             want = hyperflow.KNOWN_SHA256.get(hf.name)
- 316             event("hyperflow_file", file=hf.name, bytes=hf.stat().st_size, sha256=got, known_sha256=want)
- 317             if want is not None and got != want:
- 318                 raise ValueError(f"{hf.name}: sha256 {got} is not the released {want}")
+ 427         if args.hyperflow and not args.decode_from:  # a re-decode never reads the adapter
+ 428             hf = args.hyperflow
+ 429             got = sha256(hf)
+ 430             want = hyperflow.KNOWN_SHA256.get(hf.name)
+ 431             event("hyperflow_file", file=hf.name, bytes=hf.stat().st_size, sha256=got, known_sha256=want)
+ 432             if want is not None and got != want:
+ 433                 raise ValueError(f"{hf.name}: sha256 {got} is not the released {want}")
 ```
 
-`ref2va` frees the weight dict before decoding (`free_transformer`, main guide §8). The dict holds the LoRAs and the
+The run script passes `free_transformer=True` to `ref2va`, which then clears the weight dict before decoding. The dict holds the LoRAs and the
 endpoint aliases too, so nothing of HyperFlow outlives the denoise. A `--decode-from` re-decode with `--hyperflow`
 still runs the plan's header check, but doesn't hash or load the adapter.
 
@@ -1180,19 +1221,23 @@ still runs the plan's header check, but doesn't hash or load the adapter.
 
   Scaling the whole call's 2.34% by that ratio gives about 3%. So 8 calls ≈ 8 × 368 × 1.03 ≈ 50–51 min of denoise,
   against about 5 h for 49 calls, assuming the M3 Ultra keeps run-002's throughput otherwise.
-- **Cold calls.** A reviewer's single cold call of the same op took 4.17 s against 2.31 s, under a 20 GB
+- **Cold calls.** One cold call of the same op took 4.17 s against 2.31 s, under a 20 GB
   limit with no allocator cache. Expect the first call to be slower.
-- **Unchanged stages.** Text, references and decode are unchanged: 33 s, 17 s, and a decode not yet measured at 768p.
+- **Unchanged stages.** Text, references and decode are unchanged: 33 s, 17 s, and a decode not yet measured at 768p
+  when this was written (measured since: below).
 - **Memory.** It adds 2.8 GB of adapter weights plus transient LoRA outputs. The largest transient is the
   `ff.net.0.proj` delta, rows × 28,672 in bf16, about 3.0 GB at 52,487 rows. The same probe measured that op's peak
   over its inputs going from 3.01 to 6.05 GB. Blocks are evaluated one at a time, so these transients don't pile up
-  across blocks. HyperFlow's whole-run peak is unmeasured.
+  across blocks. HyperFlow's whole-run peak was unmeasured when this was written (measured since: below).
 - **Merging.** Merging the LoRA into the weights at load (`W + B·A`) would remove both the extra time and the
-  transients. It is not done: it rounds differently from PEFT's unmerged path, and it would need its own error budget,
-  like the modulation cache's.
+  transients. It is not done: it rounds differently from PEFT's unmerged path, and it would need its own error
+  budget.
 
 **Measured since.** HyperFlow has run on the M3 Ultra since this was written: the 1344×768 run with a 2048 px reference
-took 54 min in all, against the ≈ 50–51 min of denoise projected above. The README's table has the other sizes.
+took 54 min in all, against the ≈ 50–51 min of denoise projected above. A later native HyperFlow run (1344×768, 158
+frames, 768 px reference, the dense baseline of `docs/porting-sol-attn.md` §10) measured the decode at 177.5 s and the
+whole run's peak at 71.3 GB of process memory (86.3 GB peak MLX allocation, in the denoise). The README's table has
+the other sizes.
 
 ## 8. The tests and the oracle
 
@@ -1204,7 +1249,7 @@ itself rather than by our loader. It loads each file both ways:
 
 The transcriptions to compare against §3 and §5:
 
-📍 [`tests/test_hyperflow.py:35-51`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/tests/test_hyperflow.py#L35-L51)
+📍 [`tests/test_hyperflow.py:35-51`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/tests/test_hyperflow.py#L35-L51)
 ```python
   35 class TwoTimeEmbedder(torch.nn.Module):
   36     """embedder.py `TwoTimeEmbedder.forward`, endpoint set per forward."""
@@ -1224,7 +1269,7 @@ The transcriptions to compare against §3 and §5:
   50         r_emb = self.endpoint(r_proj)
   51         return t_emb + self.gate * (r_emb - t_emb)
 ```
-📍 [`tests/test_hyperflow.py:54-66`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/tests/test_hyperflow.py#L54-L66)
+📍 [`tests/test_hyperflow.py:54-66`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/tests/test_hyperflow.py#L54-L66)
 ```python
   54 def torch_row_time_pairs(video_indices, audio_indices, ncv, nca, n_text, vt, vr, at, ar, cvt, cat=1.0):
   55     """schedule.py `build_row_time_pairs`."""
@@ -1240,7 +1285,7 @@ The transcriptions to compare against §3 and §5:
   65     pairs, inv = torch.unique(torch.stack((t, r), dim=-1), dim=0, sorted=True, return_inverse=True)
   66     return pairs[:, 0].contiguous(), pairs[:, 1].contiguous(), inv
 ```
-📍 [`tests/test_hyperflow.py:96-116`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/tests/test_hyperflow.py#L96-L116)
+📍 [`tests/test_hyperflow.py:96-116`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/tests/test_hyperflow.py#L96-L116)
 ```python
   96 def torch_hyperflow(model, tensors, meta):
   97     """PEFT injection as HyperFlow's `_load_into` does it, on a copy: endpoint embedder copied before any LoRA."""
@@ -1297,8 +1342,11 @@ Eight tiny seeds show a wider spread than the base model's; they say nothing abo
   decoded clip against their diffusers pipeline.
 - **Shifts.** The run script uses the release's shifts (12 and 3). It does not read a modified scheduler config; a
   caller who changes those passes them to `HyperFlowMeta.schedules`.
-- **Not ported:** Sol-Attn (CUDA only), Ulysses context parallel, merged LoRA, a two-time modulation cache, and the
+- **Ported since:** Sol-Attn, as MLX ops and a Metal kernel (`docs/porting-sol-attn.md`; HyperFlow's recipe is
+  `--sparse --sparse-sink none` with `--hyperflow`, which keeps the first 2 calls dense by default).
+- **Not ported:** Ulysses context parallel, merged LoRA, a two-time modulation cache, and the
   disable/enable toggle.
 - **Licence:** the weights carry the same MiniMax H3 Community License as the base model, with the same territory
   exclusions (EU, UK, KR, US). Check its terms before use.
-- **Our own claim, not theirs:** the README's speed table is H200; the M3 Ultra figure in §7 is a projection.
+- **Our own claim, not theirs:** HyperFlow's README reports H200 timings; the M3 Ultra projection and the measured
+  runs in §7 (and in this repo's README) are ours.

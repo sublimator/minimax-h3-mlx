@@ -1,14 +1,14 @@
 <!--
 rendered_from: porting.md.j2
-rendered_at: 2026-11-18T15:07:12Z
+rendered_at: 2026-11-27T09:53:14Z
 branch: main
-commit: 2bc9db8
-commit_message: fix: train: encode an example listed twice only once
+commit: 4fbf980
+commit_message: feat: sol-attn, pdd, turbo, prompt tool, audio refs and latentsync
 -->
 
 ---
 
-<sub>Last updated: 2026-11-18 | branch: main | commit: 2bc9db8 (fix: train: encode an example listed twice only once)</sub>
+<sub>Last updated: 2026-11-27 | branch: main | commit: 4fbf980 (feat: sol-attn, pdd, turbo, prompt tool, audio refs and latentsync)</sub>
 
 ---
 
@@ -77,8 +77,8 @@ tests bound the differences; they do not promise bit-identity everywhere.
 | 5 s target (124 frames) | 37 latent frames, 207 audio latents per channel |
 
 Each visual reference adds **two** blocks of rows: its Qwen vision tokens in the text, and its VAE latent rows in the
-packed sequence. A review counted one 2048×2048 image with the prompt "A person smiles." at the default
-canvas and 124 frames: **45,914 rows**. That is 37,296 target video, 414 target audio, 4,096 image VAE rows and 4,108
+packed sequence. For one 2048×2048 image with the prompt "A person smiles." at the default
+canvas and 124 frames, the measured sequence had **45,914 rows**. That is 37,296 target video, 414 target audio, 4,096 image VAE rows and 4,108
 text/vision rows. A 480p (864×480) target has 14,985 video rows instead of 37,296.
 
 ---
@@ -263,7 +263,7 @@ The original:
 The port is the same algorithm in numpy (float64 positions, int64 indices). It reads each reference's geometry from a
 shape rather than a tensor, so it needs no torch:
 
-📍 [`src/h3mlx/packing.py:112-192`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/packing.py#L112-L192)
+📍 [`src/h3mlx/packing.py:112-192`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/packing.py#L112-L192)
 ```python
  112 def build_ref2va_packed_sequence(
  113     text_token_tags,
@@ -385,7 +385,7 @@ The rotary grids themselves:
   97     )
   98     return origin + torch.cat([torch.zeros(1, dtype=torch.float64), spans[:-1].cumsum(0)])
 ```
-📍 [`src/h3mlx/ops.py:357-362`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/ops.py#L357-L362)
+📍 [`src/h3mlx/ops.py:357-362`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/ops.py#L357-L362)
 ```python
  357 def temporal_position_grid(num_latent_frames: int, origin: float) -> np.ndarray:
  358     spans = np.array(
@@ -434,14 +434,14 @@ One `inv_freq` vector serves all three axes. The `(t, h, w)` angle blocks are co
   73     return torch.cat((hidden_states_rotary, hidden_states_pass), dim=-1).contiguous()
 ```
 
-📍 [`src/h3mlx/ops.py:18-21`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/ops.py#L18-L21)
+📍 [`src/h3mlx/ops.py:18-21`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/ops.py#L18-L21)
 ```python
   18 def rope_inv_freq(rope_freq_dim: int = 16, rope_theta: float = 10000.0) -> mx.array:
   19     """Built in numpy float32: bit-identical to torch's `theta ** (arange / 2f)`; MLX's pow is 1 ulp off at f=16."""
   20     exps = np.arange(0, 2 * rope_freq_dim, 2, dtype=np.float32) / np.float32(2 * rope_freq_dim)
   21     return mx.array((np.float32(1) / np.power(np.float32(rope_theta), exps)).astype(np.float32))
 ```
-📍 [`src/h3mlx/ops.py:24-30`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/ops.py#L24-L30)
+📍 [`src/h3mlx/ops.py:24-30`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/ops.py#L24-L30)
 ```python
   24 def rope_cos_sin(position_ids: mx.array, inv_freq: mx.array) -> tuple[mx.array, mx.array]:
   25     """(seq, 3) positions -> cos, sin of shape (seq, 2 * 3 * rope_freq_dim), float32."""
@@ -451,7 +451,7 @@ One `inv_freq` vector serves all three axes. The `(t, h, w)` angle blocks are co
   29     freqs = mx.concatenate([freqs, freqs], axis=-1)
   30     return mx.cos(freqs), mx.sin(freqs)
 ```
-📍 [`src/h3mlx/ops.py:33-41`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/ops.py#L33-L41)
+📍 [`src/h3mlx/ops.py:33-41`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/ops.py#L33-L41)
 ```python
   33 def apply_rotary(x: mx.array, cos: mx.array, sin: mx.array) -> mx.array:
   34     """x: (batch, seq, heads, head_dim); rotates the leading cos.shape[-1] channels (rotate_half), passes the rest."""
@@ -483,7 +483,7 @@ its pair with `timestep_index · 3 + modality_tag`.
  130         temb = temb.view(-1, 6 * self.hidden_size)
  131         return temb.chunk(6, dim=-1)
 ```
-📍 [`src/h3mlx/ops.py:149-155`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/ops.py#L149-L155)
+📍 [`src/h3mlx/ops.py:149-155`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/ops.py#L149-L155)
 ```python
  149 def adaln_modulation(temb: mx.array, w: mx.array, b: mx.array, hidden_size: int) -> list[mx.array]:
  150     """MiniMaxH3AdaLayerNormModulation: (num_t, temb_dim) -> 6 x (num_t * 3, hidden), rows [t0m0, t0m1, t0m2, t1m0..].
@@ -493,7 +493,7 @@ its pair with `timestep_index · 3 + modality_tag`.
  154     """
  155     return adaln_tables(temb, {"linear.weight": w, "linear.bias": b}, hidden_size, "linear")
 ```
-📍 [`src/h3mlx/ops.py:158-163`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/ops.py#L158-L163)
+📍 [`src/h3mlx/ops.py:158-163`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/ops.py#L158-L163)
 ```python
  158 def adaln_tables(temb: mx.array, p: dict, hidden_size: int, name: str = "adaln_proj.linear") -> list[mx.array]:
  159     """`adaln_modulation` from the weights dict `p`: the projection `name` goes through `plinear`, so a LoRA on it
@@ -502,7 +502,7 @@ its pair with `timestep_index · 3 + modality_tag`.
  162     out = out.reshape(-1, 6 * hidden_size)
  163     return mx.split(out, 6, axis=-1)
 ```
-📍 [`src/h3mlx/ops.py:186-188`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/ops.py#L186-L188)
+📍 [`src/h3mlx/ops.py:186-188`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/ops.py#L186-L188)
 ```python
  186 def modulate(x: mx.array, shift: mx.array, scale: mx.array, rows: mx.array, take=take_rows) -> mx.array:
  187     """x * (1 + scale[rows]) + shift[rows]; x is (batch, seq, hidden), rows (seq,) index the AdaLN table."""
@@ -516,11 +516,11 @@ training forward does, for the sake of the gather's gradient; that guide's §7.1
 
 The `silu` here runs on the f32 timestep embedding, and only its result is cast to the bf16 projection, as the
 original's comment explains. The place where a bf16 `silu` could round differently is the feed-forward gate. There our
-`silu` computes in f32 and rounds once, as torch's does. Before this, a review found a one-ulp difference at 304 of 1,001
+`silu` computes in f32 and rounds once, as torch's does. The earlier implementation differed by one ulp at 304 of 1,001
 bf16 values in [−5, 5]. (`plinear(x, p, "net.0.proj")` below is exactly `linear(x, p["net.0.proj.weight"])` unless the
-weight dict also carries a LoRA for that name; only HyperFlow does, see §9.)
+weight dict also carries a LoRA for that name: HyperFlow, PDD, Turbo or a trained adapter, see §9.)
 
-📍 [`src/h3mlx/ops.py:278-282`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/ops.py#L278-L282)
+📍 [`src/h3mlx/ops.py:278-282`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/ops.py#L278-L282)
 ```python
  278 def swiglu_ff(x: mx.array, p: dict) -> mx.array:
  279     """diffusers FeedForward(activation_fn="swiglu", bias=False): proj -> (h, gate) -> h * silu(gate) -> out."""
@@ -528,7 +528,7 @@ weight dict also carries a LoRA for that name; only HyperFlow does, see §9.)
  281     h, gate = mx.split(h, 2, axis=-1)
  282     return plinear(h * silu(gate), p, "net.2")
 ```
-📍 [`src/h3mlx/ops.py:54-58`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/ops.py#L54-L58)
+📍 [`src/h3mlx/ops.py:54-58`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/ops.py#L54-L58)
 ```python
   54 def silu(x: mx.array) -> mx.array:
   55     """torch's silu rounds once: compute in float32, cast back (a bf16 x * sigmoid(x) is off by one ulp at ~30% of
@@ -589,7 +589,7 @@ LoRA-aware `linear`.
  208         hidden_states = attn.to_out[1](hidden_states)
  209         return hidden_states
 ```
-📍 [`src/h3mlx/ops.py:254-275`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/ops.py#L254-L275)
+📍 [`src/h3mlx/ops.py:254-275`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/ops.py#L254-L275)
 ```python
  254 def attn_block(
  255     x: mx.array,
@@ -614,7 +614,7 @@ LoRA-aware `linear`.
  274     o = attend(q, k, v, mask).reshape(b, s, -1)
  275     return plinear(o, p, "to_out.0")
 ```
-📍 [`src/h3mlx/ops.py:212-220`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/ops.py#L212-L220)
+📍 [`src/h3mlx/ops.py:212-220`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/ops.py#L212-L220)
 ```python
  212 def attention(q: mx.array, k: mx.array, v: mx.array, mask: mx.array | None = None) -> mx.array:
  213     """Full self-attention. q, k, v: (batch, seq, heads, head_dim) as diffusers lays them out; returns the same layout.
@@ -663,7 +663,7 @@ shows the two give the same rows in MLX, with a junk tail that does change the o
  372
  373         return hidden_states
 ```
-📍 [`src/h3mlx/ops.py:428-453`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/ops.py#L428-L453)
+📍 [`src/h3mlx/ops.py:428-453`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/ops.py#L428-L453)
 ```python
  428 def dit_block(
  429     x: mx.array,
@@ -694,7 +694,8 @@ shows the two give the same rows in MLX, with a junk tail that does change the o
 ```
 
 `modulation=` lets a precomputed table replace the per-step projection (§2.6). `take=` is the gather of the tables'
-rows, as in `modulate`.
+rows, as in `modulate`. `attend=` is the attention itself: `attention` unless the caller passes another (the
+training forward, `docs/porting-lora-training.md`; sparse attention, `docs/porting-sol-attn.md`).
 
 ### 2.5 The whole forward
 
@@ -811,7 +812,7 @@ which `dit_forward` calls and the training forward shares (`docs/porting-lora-tr
 projected at its own weights' dtype, the text goes through the 2-layer token refiner, and the rows are scattered into
 the packed buffer:
 
-📍 [`src/h3mlx/ops.py:482-490`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/ops.py#L482-L490)
+📍 [`src/h3mlx/ops.py:482-490`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/ops.py#L482-L490)
 ```python
  482     v = plinear(video.astype(p["proj_in.weight"].dtype), p, "proj_in", bias=True)
  483     a = plinear(audio.astype(p["audio_proj_in.weight"].dtype), p, "audio_proj_in", bias=True)
@@ -827,30 +828,33 @@ the packed buffer:
 The AdaLN rows, then the 50 blocks. Each block is evaluated before the next is built, so MLX's lazy graph never spans
 more than one block. This does not cap the sequence length or the total memory. Without HyperFlow, `endpoint` is
 `None` and `two_time_embedding` is exactly `timestep_embedding` (time_proj, then time_embedder); with it, it is
-HyperFlow's two-time embedder (§9 and `docs/porting-hyperflow.md` §3):
+HyperFlow's two-time embedder (§9 and `docs/porting-hyperflow.md` §3). Every block's attention is the dense `attention`
+unless the caller passes `attend_for(i)`, which sparse attention uses (`docs/porting-sol-attn.md` §8); the token refiner
+always stays dense:
 
-📍 [`src/h3mlx/ops.py:536-550`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/ops.py#L536-L550)
+📍 [`src/h3mlx/ops.py:538-553`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/ops.py#L538-L553)
 ```python
- 536     mx.eval(x)  # projections + refiner + scatter as their own graph, before the first block
- 537     if cache is None:
- 538         temb = two_time_embedding(timestep, endpoint, p, cfg)
- 539         t_rows = timestep_indices
- 540     else:
- 541         if endpoint is not None or "endpoint_time_embedder.linear_1.weight" in p:
- 542             raise NotImplementedError("ModulationCache is keyed by t alone; HyperFlow's tables depend on (t, r)")
- 543         temb = None
- 544         call_blocks, call_out = cache.call(timestep)  # this call's own tables: the same rows as computing them here
- 545         t_rows = timestep_indices
- 546     adaln_indices = t_rows * MODALITY_NUM + token_tags
- 547     for i in range(cfg["num_layers"]):
- 548         x = dit_block(x, temb, adaln_indices, rotary, _sub(p, f"transformer_blocks.{i}."), heads, hidden, eps, qk_eps,
- 549                       modulation=None if cache is None else call_blocks[i])
- 550         mx.eval(x)  # one block's graph at a time: bounds activation memory at 20-50k rows
+ 538     mx.eval(x)  # projections + refiner + scatter as their own graph, before the first block
+ 539     if cache is None:
+ 540         temb = two_time_embedding(timestep, endpoint, p, cfg)
+ 541         t_rows = timestep_indices
+ 542     else:
+ 543         if endpoint is not None or "endpoint_time_embedder.linear_1.weight" in p:
+ 544             raise NotImplementedError("ModulationCache is keyed by t alone; HyperFlow's tables depend on (t, r)")
+ 545         temb = None
+ 546         call_blocks, call_out = cache.call(timestep)  # this call's own tables: the same rows as computing them here
+ 547         t_rows = timestep_indices
+ 548     adaln_indices = t_rows * MODALITY_NUM + token_tags
+ 549     for i in range(cfg["num_layers"]):
+ 550         x = dit_block(x, temb, adaln_indices, rotary, _sub(p, f"transformer_blocks.{i}."), heads, hidden, eps, qk_eps,
+ 551                       modulation=None if cache is None else call_blocks[i],
+ 552                       attend=attention if attend_for is None else attend_for(i))
+ 553         mx.eval(x)  # one block's graph at a time: bounds activation memory at 20-50k rows
 ```
 
 The final shift/scale norm, the cast to the f32 heads, and gathering the video and audio rows:
 
-📍 [`src/h3mlx/ops.py:500-504`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/ops.py#L500-L504)
+📍 [`src/h3mlx/ops.py:500-504`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/ops.py#L500-L504)
 ```python
  500     h = rms_norm(x, p["norm_out.norm.weight"], cfg["final_norm_eps"])
  501     x = h * (1.0 + take(scale, t_rows)) + take(shift, t_rows)
@@ -872,9 +876,11 @@ function, not a drop-in replacement for the module.
 ### 2.6 Ours only: the modulation cache (opt-in, not used by `ref2va`)
 
 The modulations depend only on the timestep, never on the latents. A run can therefore compute every block's tables
-up front for every model call it will make, and drop the `adaln_proj` weights.
+up front for every model call it will make, and drop the projections that make them: every block's `adaln_proj` and
+the final `norm_out.linear`.
 
-**What that saves.** The dropped projections hold 26.08 GB of `transformer_ref`'s 66.28 GB of bf16 parameters. The
+**What that saves.** The dropped projections hold 26.08 GB of `transformer_ref`'s 66.28 GB of parameters (26.02 GB
+of them `adaln_proj`). The
 tables cost 9.7 MB per timestep of each call (96,768 bf16 values in each of 50 blocks), so 1-2 GB for a 50-point
 schedule whose calls carry two to four distinct timesteps each. These are parameter bytes, not a measured peak.
 
@@ -900,94 +906,94 @@ one bf16 step in 165 entries of the first block, and 8 steps turned that into a 
 - **On that larger model at each of the schedule's 49 timestep plans:** cached and uncached are bit-identical, and
   uncached stays within 1.25× torch-bf16's own error against an f32 run, plus 0.0001 (worst observed 1.06×).
 
-📍 [`src/h3mlx/ops.py:560-635`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/ops.py#L560-L635)
+📍 [`src/h3mlx/ops.py:563-638`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/ops.py#L563-L638)
 ```python
- 560 class ModulationCache:
- 561     """Every block's six AdaLN tables (and norm_out's shift/scale) for each model call of a run, computed up front.
- 562
- 563     The modulation depends only on a call's timesteps and the weights, never on the latents, so a sampling run can
- 564     precompute it and drop the `adaln_proj` weights (~26 GB of transformer_ref's ~66 GB in bf16). `calls` lists each
- 565     call's distinct timesteps as `denoise` passes them (`schedule_calls`). Each call's tables are computed from exactly
- 566     that array, so they are bit-identical to what `dit_block` and `norm_out` compute inside the call. (One product over
- 567     the union of all timesteps is the same maths but rounds differently in bf16, and over 8 steps that drew a different
- 568     picture from the same seed.) A call's table rows are [t0m0, t0m1, t0m2, t1m0, ...], as `adaln_modulation` returns.
- 569
- 570     `drop=True` pops each projection from `p` as soon as its tables are evaluated (what `drop_weights` returns, done in
- 571     place). With lazily loaded weights and no other reference to them, only one block's projection is then resident
- 572     at a time, even when the rest of the transformer already is (a quantized one: 11-21 GB, plus all 26 GB of
- 573     projections otherwise). Popping can't free arrays someone else still holds.
- 574     """
- 575
- 576     def __init__(self, p: dict, cfg: dict, calls, drop: bool = False):
- 577         if "endpoint_time_embedder.linear_1.weight" in p:
- 578             raise NotImplementedError("ModulationCache is keyed by t alone; HyperFlow's tables depend on (t, r)")
- 579         arrays = {}
- 580         for u in calls:  # distinct calls, in first-seen order; float32, as `denoise` passes them
- 581             a = self.row(u)
- 582             arrays.setdefault(tuple(a.tolist()), a)
- 583         self._index = {k: c for c, k in enumerate(arrays)}
- 584         self.t = np.unique(np.concatenate(list(arrays.values()))) if arrays else np.zeros(0, np.float32)
- 585         tembs = [timestep_embedding(mx.array(a), _sub(p, "time_embedder."), cfg["freq_dim"]) for a in arrays.values()]
- 586         mx.eval(tembs)
- 587         hidden = cfg["hidden_size"]
- 588         self.blocks = [[] for _ in arrays]  # [call][block] -> the six tables
- 589         for i in range(cfg["num_layers"]):
- 590             name = f"transformer_blocks.{i}.adaln_proj.linear"
- 591             tables = [adaln_tables(temb, p, hidden, name) for temb in tembs]
- 592             mx.eval(tables)
- 593             for c, tab in enumerate(tables):
- 594                 self.blocks[c].append(tab)
- 595             if drop:
- 596                 for k in self._projection_keys(p, name):
- 597                     del p[k]
- 598         self.out = [norm_out_tables(temb, p) for temb in tembs]
- 599         mx.eval(self.out)
- 600         if drop:
- 601             for k in self._projection_keys(p, "norm_out.linear"):
- 602                 del p[k]
- 603
- 604     @staticmethod
- 605     def _projection_keys(p: dict, name: str) -> list[str]:
- 606         """The keys of one projection the cache replaces: its weight, its bias, and any LoRA on it (which the tables
- 607         already include)."""
- 608         return [k for k in p if k in (name + ".weight", name + ".bias") or k.startswith(name + ".lora_")]
- 609
- 610     @staticmethod
- 611     def row(timestep) -> np.ndarray:
- 612         """A call's distinct timesteps as one row of float32 (what `row_timesteps` returns and `dit_forward` embeds),
- 613         from a list, a numpy array or an mx.array of any float dtype."""
- 614         if isinstance(timestep, mx.array):
- 615             timestep = np.array(timestep.astype(mx.float32))
- 616         a = np.asarray(timestep, dtype=np.float32)
- 617         if a.ndim != 1:
- 618             raise ValueError(f"a call's timesteps are one row of distinct values, got shape {a.shape}")
- 619         return a
- 620
- 621     def call(self, timestep: mx.array) -> tuple[list, list]:
- 622         """(each block's six tables, norm_out's [shift, scale]) for the call with these distinct timesteps."""
- 623         k = tuple(self.row(timestep).tolist())
- 624         if k not in self._index:
- 625             raise KeyError(f"timesteps {k} are not one of the {len(self._index)} calls the cache was built for")
- 626         c = self._index[k]
- 627         return self.blocks[c], self.out[c]
- 628
- 629     @staticmethod
- 630     def drop_weights(p: dict, cfg: dict) -> dict:
- 631         """A new dict without the projections the cache replaces. The memory is freed only when nothing else (e.g. the
- 632         caller's original dict) still references those arrays."""
- 633         names = [f"transformer_blocks.{i}.adaln_proj.linear" for i in range(cfg["num_layers"])] + ["norm_out.linear"]
- 634         gone = {k for name in names for k in ModulationCache._projection_keys(p, name)}
- 635         return {k: v for k, v in p.items() if k not in gone}
+ 563 class ModulationCache:
+ 564     """Every block's six AdaLN tables (and norm_out's shift/scale) for each model call of a run, computed up front.
+ 565
+ 566     The modulation depends only on a call's timesteps and the weights, never on the latents, so a sampling run can
+ 567     precompute it and drop the `adaln_proj` weights (~26 GB of transformer_ref's ~66 GB in bf16). `calls` lists each
+ 568     call's distinct timesteps as `denoise` passes them (`schedule_calls`). Each call's tables are computed from exactly
+ 569     that array, so they are bit-identical to what `dit_block` and `norm_out` compute inside the call. (One product over
+ 570     the union of all timesteps is the same maths but rounds differently in bf16, and over 8 steps that drew a different
+ 571     picture from the same seed.) A call's table rows are [t0m0, t0m1, t0m2, t1m0, ...], as `adaln_modulation` returns.
+ 572
+ 573     `drop=True` pops each projection from `p` as soon as its tables are evaluated (what `drop_weights` returns, done in
+ 574     place). With lazily loaded weights and no other reference to them, only one block's projection is then resident
+ 575     at a time, even when the rest of the transformer already is (a quantized one: 11-21 GB, plus all 26 GB of
+ 576     projections otherwise). Popping can't free arrays someone else still holds.
+ 577     """
+ 578
+ 579     def __init__(self, p: dict, cfg: dict, calls, drop: bool = False):
+ 580         if "endpoint_time_embedder.linear_1.weight" in p:
+ 581             raise NotImplementedError("ModulationCache is keyed by t alone; HyperFlow's tables depend on (t, r)")
+ 582         arrays = {}
+ 583         for u in calls:  # distinct calls, in first-seen order; float32, as `denoise` passes them
+ 584             a = self.row(u)
+ 585             arrays.setdefault(tuple(a.tolist()), a)
+ 586         self._index = {k: c for c, k in enumerate(arrays)}
+ 587         self.t = np.unique(np.concatenate(list(arrays.values()))) if arrays else np.zeros(0, np.float32)
+ 588         tembs = [timestep_embedding(mx.array(a), _sub(p, "time_embedder."), cfg["freq_dim"]) for a in arrays.values()]
+ 589         mx.eval(tembs)
+ 590         hidden = cfg["hidden_size"]
+ 591         self.blocks = [[] for _ in arrays]  # [call][block] -> the six tables
+ 592         for i in range(cfg["num_layers"]):
+ 593             name = f"transformer_blocks.{i}.adaln_proj.linear"
+ 594             tables = [adaln_tables(temb, p, hidden, name) for temb in tembs]
+ 595             mx.eval(tables)
+ 596             for c, tab in enumerate(tables):
+ 597                 self.blocks[c].append(tab)
+ 598             if drop:
+ 599                 for k in self._projection_keys(p, name):
+ 600                     del p[k]
+ 601         self.out = [norm_out_tables(temb, p) for temb in tembs]
+ 602         mx.eval(self.out)
+ 603         if drop:
+ 604             for k in self._projection_keys(p, "norm_out.linear"):
+ 605                 del p[k]
+ 606
+ 607     @staticmethod
+ 608     def _projection_keys(p: dict, name: str) -> list[str]:
+ 609         """The keys of one projection the cache replaces: its weight, its bias, and any LoRA on it (which the tables
+ 610         already include)."""
+ 611         return [k for k in p if k in (name + ".weight", name + ".bias") or k.startswith(name + ".lora_")]
+ 612
+ 613     @staticmethod
+ 614     def row(timestep) -> np.ndarray:
+ 615         """A call's distinct timesteps as one row of float32 (what `row_timesteps` returns and `dit_forward` embeds),
+ 616         from a list, a numpy array or an mx.array of any float dtype."""
+ 617         if isinstance(timestep, mx.array):
+ 618             timestep = np.array(timestep.astype(mx.float32))
+ 619         a = np.asarray(timestep, dtype=np.float32)
+ 620         if a.ndim != 1:
+ 621             raise ValueError(f"a call's timesteps are one row of distinct values, got shape {a.shape}")
+ 622         return a
+ 623
+ 624     def call(self, timestep: mx.array) -> tuple[list, list]:
+ 625         """(each block's six tables, norm_out's [shift, scale]) for the call with these distinct timesteps."""
+ 626         k = tuple(self.row(timestep).tolist())
+ 627         if k not in self._index:
+ 628             raise KeyError(f"timesteps {k} are not one of the {len(self._index)} calls the cache was built for")
+ 629         c = self._index[k]
+ 630         return self.blocks[c], self.out[c]
+ 631
+ 632     @staticmethod
+ 633     def drop_weights(p: dict, cfg: dict) -> dict:
+ 634         """A new dict without the projections the cache replaces. The memory is freed only when nothing else (e.g. the
+ 635         caller's original dict) still references those arrays."""
+ 636         names = [f"transformer_blocks.{i}.adaln_proj.linear" for i in range(cfg["num_layers"])] + ["norm_out.linear"]
+ 637         gone = {k for name in names for k in ModulationCache._projection_keys(p, name)}
+ 638         return {k: v for k, v in p.items() if k not in gone}
 ```
-📍 [`src/h3mlx/denoise.py:149-155`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/denoise.py#L149-L155)
+📍 [`src/h3mlx/denoise.py:169-175`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/denoise.py#L169-L175)
 ```python
- 149 def schedule_calls(layout: Layout, schedules: Schedules) -> list[np.ndarray]:
- 150     """Each model call's distinct timesteps over the whole run, exactly as `denoise` passes them: what a
- 151     ModulationCache needs to build bit-identical tables."""
- 152     if schedules.two_time:
- 153         raise NotImplementedError("ModulationCache is keyed by t alone; HyperFlow's tables depend on (t, r)")
- 154     return [row_timesteps(layout, float(t), float(ta), max(float(t), KEYFRAME_NOISE_AUG), 1.0)[0]
- 155             for t, ta in zip(schedules.video_timesteps, schedules.audio_timesteps)]
+ 169 def schedule_calls(layout: Layout, schedules: Schedules) -> list[np.ndarray]:
+ 170     """Each model call's distinct timesteps over the whole run, exactly as `denoise` passes them: what a
+ 171     ModulationCache needs to build bit-identical tables."""
+ 172     if schedules.two_time:
+ 173         raise NotImplementedError("ModulationCache is keyed by t alone; HyperFlow's tables depend on (t, r)")
+ 174     return [row_timesteps(layout, float(t), float(ta), max(float(t), KEYFRAME_NOISE_AUG), 1.0)[0]
+ 175             for t, ta in zip(schedules.video_timesteps, schedules.audio_timesteps)]
 ```
 
 ---
@@ -1050,7 +1056,7 @@ calls**. diffusers' default of 50 runs 49 forwards. The tests' "3" and "5" run 2
  169         self._step_index = None
  170         self._begin_index = None
 ```
-📍 [`src/h3mlx/ops.py:401-411`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/ops.py#L401-L411)
+📍 [`src/h3mlx/ops.py:401-411`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/ops.py#L401-L411)
 ```python
  401 def flow_sigmas(num_inference_steps: int, shift: float) -> np.ndarray:
  402     """linspace(1, 0, n) in float32, exponential shift, consecutive duplicates collapsed. Terminal 0 included."""
@@ -1069,7 +1075,7 @@ On arm64, `torch.linspace` fills each half of the grid from its own end, with a 
 differs in the last bit at nine positions for N = 50. The port reproduces torch's fill; `tests/test_ops.py` checks it
 bit-exact for every N from 2 to 1999.
 
-📍 [`src/h3mlx/ops.py:376-390`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/ops.py#L376-L390)
+📍 [`src/h3mlx/ops.py:376-390`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/ops.py#L376-L390)
 ```python
  376 def torch_linspace_f32(start: float, end: float, steps: int) -> np.ndarray:
  377     """torch.linspace(start, end, steps, dtype=float32) bit for bit (CPU, arm64): float32 step, the first half filled
@@ -1152,7 +1158,7 @@ bit-exact for every N from 2 to 1999.
  282             return (prev_sample,)
  283         return MiniMaxH3SchedulerOutput(prev_sample=prev_sample)
 ```
-📍 [`src/h3mlx/ops.py:414-422`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/ops.py#L414-L422)
+📍 [`src/h3mlx/ops.py:414-422`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/ops.py#L414-L422)
 ```python
  414 def flow_step(v: mx.array, t: float, x: mx.array, sigma: float, sigma_next: float) -> mx.array:
  415     """x0 = x + (1 - t) * v (sigma from the timestep, in x's dtype); x_next = r*x + (1 - r)*x0, r = s_next / s, f32."""
@@ -1314,7 +1320,7 @@ diffusers builds the per-row plan once, then each loop step runs the transformer
 
 The port does all three in one loop:
 
-📍 [`src/h3mlx/denoise.py:69-77`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/denoise.py#L69-L77)
+📍 [`src/h3mlx/denoise.py:69-77`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/denoise.py#L69-L77)
 ```python
   69 def row_timesteps(layout: Layout, video_t: float, audio_t: float, cond_video_t: float, cond_audio_t: float):
   70     """Per-row timesteps reduced to (sorted distinct values, inverse index), like `build_row_timesteps`."""
@@ -1326,7 +1332,7 @@ The port does all three in one loop:
   76     uniq, inv = np.unique(rt, return_inverse=True)
   77     return uniq, inv
 ```
-📍 [`src/h3mlx/denoise.py:97-146`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/denoise.py#L97-L146)
+📍 [`src/h3mlx/denoise.py:97-166`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/denoise.py#L97-L166)
 ```python
   97 def denoise(
   98     params: dict,
@@ -1339,49 +1345,74 @@ The port does all three in one loop:
  105     on_step=None,
  106     cache: "ops.ModulationCache | None" = None,
  107     check_finite: bool = False,
- 108 ):
- 109     """video_rows (n_video, patch_dim) with conditioning rows first; audio_rows (n_audio, audio_ch) with reference rows
- 110     first; prompt_embeds (1, n_text, text_dim). Returns the final (video_rows, audio_rows). With `cache`
- 111     (`ops.ModulationCache` built from `schedule_calls`), the AdaLN projections are not evaluated per step."""
- 112     lay = {
- 113         "token_tags": mx.array(layout.token_tags),
- 114         "position_ids": mx.array(layout.position_ids.astype(np.float32)),
- 115         "video_indices": mx.array(layout.video_indices),
- 116         "audio_indices": mx.array(layout.audio_indices),
- 117         "text_indices": mx.array(layout.text_indices),
- 118     }
- 119     ncv, nca = layout.num_condition_video_rows, layout.num_condition_audio_rows
- 120     vts, ats = schedules.video_timesteps, schedules.audio_timesteps
- 121     for i, (t, ta) in enumerate(zip(vts, ats)):
- 122         cond_t = max(float(t), KEYFRAME_NOISE_AUG)
- 123         if schedules.two_time:
- 124             uniq, ends, inv = row_time_pairs(layout, float(t), float(schedules.video_endpoints[i]), float(ta),
- 125                                              float(schedules.audio_endpoints[i]), cond_t, 1.0)
- 126             endpoint = mx.array(ends)
- 127         else:
- 128             uniq, inv = row_timesteps(layout, float(t), float(ta), cond_t, 1.0)
- 129             endpoint = None
- 130         v_pred, a_pred = ops.dit_forward(
- 131             params, cfg, video_rows[None], audio_rows[None], prompt_embeds, mx.array(uniq), mx.array(inv), **lay,
- 132             cache=cache, endpoint=endpoint,
- 133         )
- 134         new_v = ops.flow_step(v_pred[0, ncv:].astype(mx.float32), float(t), video_rows[ncv:],
- 135                               float(schedules.video_sigmas[i]), float(schedules.video_sigmas[i + 1]))
- 136         new_a = ops.flow_step(a_pred[0, nca:].astype(mx.float32), float(ta), audio_rows[nca:],
- 137                               float(schedules.audio_sigmas[i]), float(schedules.audio_sigmas[i + 1]))
- 138         video_rows = mx.concatenate([video_rows[:ncv], new_v]) if ncv else new_v
- 139         audio_rows = mx.concatenate([audio_rows[:nca], new_a]) if nca else new_a
- 140         mx.eval(video_rows, audio_rows)
- 141         if check_finite:
- 142             assert_finite(f"step {i} video rows", video_rows)
- 143             assert_finite(f"step {i} audio rows", audio_rows)
- 144         if on_step:
- 145             on_step(i, t)
- 146     return video_rows, audio_rows
+ 108     attention=None,
+ 109     heads=None,
+ 110 ):
+ 111     """video_rows (n_video, patch_dim) with conditioning rows first; audio_rows (n_audio, audio_ch) with reference rows
+ 112     first; prompt_embeds (1, n_text, text_dim). Returns the final (video_rows, audio_rows). With `cache`
+ 113     (`ops.ModulationCache` built from `schedule_calls`), the AdaLN projections are not evaluated per step. With
+ 114     `attention` (e.g. `sparse.H3SparseAttention`), each call starts with `attention.begin_call(i, calls, layout)`,
+ 115     which returns the per-block attention `dit_forward` uses. With `heads` (`pdd.Heads`), each call starts with
+ 116     `heads.begin_call(i, params)`, which writes that call's fused output heads into `params`."""
+ 117     lay = {
+ 118         "token_tags": mx.array(layout.token_tags),
+ 119         "position_ids": mx.array(layout.position_ids.astype(np.float32)),
+ 120         "video_indices": mx.array(layout.video_indices),
+ 121         "audio_indices": mx.array(layout.audio_indices),
+ 122         "text_indices": mx.array(layout.text_indices),
+ 123     }
+ 124     ncv, nca = layout.num_condition_video_rows, layout.num_condition_audio_rows
+ 125     vts, ats = schedules.video_timesteps, schedules.audio_timesteps
+ 126     has_pdd = "proj_out.pdd_weight" in params
+ 127     if heads is None and has_pdd:
+ 128         raise ValueError("these weights carry PDD's parallel heads: pass the `heads` pdd.load returned")
+ 129     if heads is not None:
+ 130         if not has_pdd:
+ 131             raise ValueError("`heads` without PDD weights: attach the file with pdd.load / pdd.attach")
+ 132         if len(vts) != heads.meta.nfe:
+ 133             raise ValueError(f"PDD runs {heads.meta.nfe} calls; this schedule has {len(vts)} "
+ 134                              f"(build it with meta.schedules())")
+ 135         params = dict(params)  # each call's fused heads go into this copy, not the caller's weights
+ 136     for i, (t, ta) in enumerate(zip(vts, ats)):
+ 137         cond_t = max(float(t), KEYFRAME_NOISE_AUG)
+ 138         if schedules.two_time:
+ 139             uniq, ends, inv = row_time_pairs(layout, float(t), float(schedules.video_endpoints[i]), float(ta),
+ 140                                              float(schedules.audio_endpoints[i]), cond_t, 1.0)
+ 141             endpoint = mx.array(ends)
+ 142         else:
+ 143             uniq, inv = row_timesteps(layout, float(t), float(ta), cond_t, 1.0)
+ 144             endpoint = None
+ 145         if heads is not None:  # PDD: this call's fused output heads
+ 146             heads.begin_call(i, params)
+ 147         #@@start sparse-hook
+ 148         attend_for = None if attention is None else attention.begin_call(i, len(vts), layout)
+ 149         v_pred, a_pred = ops.dit_forward(
+ 150             params, cfg, video_rows[None], audio_rows[None], prompt_embeds, mx.array(uniq), mx.array(inv), **lay,
+ 151             cache=cache, endpoint=endpoint, attend_for=attend_for,
+ 152         )
+ 153         #@@end sparse-hook
+ 154         new_v = ops.flow_step(v_pred[0, ncv:].astype(mx.float32), float(t), video_rows[ncv:],
+ 155                               float(schedules.video_sigmas[i]), float(schedules.video_sigmas[i + 1]))
+ 156         new_a = ops.flow_step(a_pred[0, nca:].astype(mx.float32), float(ta), audio_rows[nca:],
+ 157                               float(schedules.audio_sigmas[i]), float(schedules.audio_sigmas[i + 1]))
+ 158         video_rows = mx.concatenate([video_rows[:ncv], new_v]) if ncv else new_v
+ 159         audio_rows = mx.concatenate([audio_rows[:nca], new_a]) if nca else new_a
+ 160         mx.eval(video_rows, audio_rows)
+ 161         if check_finite:
+ 162             assert_finite(f"step {i} video rows", video_rows)
+ 163             assert_finite(f"step {i} audio rows", audio_rows)
+ 164         if on_step:
+ 165             on_step(i, t)
+ 166     return video_rows, audio_rows
 ```
 
 `tests/test_denoise.py` runs the port against a torch loop assembled from diffusers' own scheduler, row plan and
-transformer, for 3 and 5 grid points. The reference rows come back untouched.
+transformer, for 3 and 5 grid points. The reference rows come back untouched. Three things in the loop are not the
+official sampler's and are off unless asked for. `schedules.two_time` is HyperFlow's second time input
+(`docs/porting-hyperflow.md` §5-6). `heads=` is PDD's per-call output heads (`docs/porting-pdd.md` §5). The
+`attention=` argument is the hook for sparse attention (`docs/porting-sol-attn.md` §8): before each call the policy
+picks every block's attention. The port with an all-dense policy is bit-identical to the port with no policy
+(`tests/test_sparse.py::test_denoise_with_an_all_dense_policy_is_the_dense_denoise_bit_for_bit`).
 
 ---
 
@@ -1395,6 +1426,9 @@ layer's output would be the wrong one.
 - an image: `<Picture i>: ` plus an image block;
 - audio: `<Audio j>: ` alone;
 - a video: `<Video k>: ` plus one timestamped block per merged frame pair.
+
+A reference that carries sound (an audio clip, or a video passed with its soundtrack) first takes the next
+`<Audio j>: ` label, so a video's own sound is labelled just before its `<Video k>: `.
 
 The prompt follows verbatim, with no chat template.
 
@@ -1471,7 +1505,7 @@ The prompt follows verbatim, with no chat template.
  611         emit(text(prompt))
  612         return token_ids, token_tags
 ```
-📍 [`src/h3mlx/presentation.py:30-74`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/presentation.py#L30-L74)
+📍 [`src/h3mlx/presentation.py:30-74`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/presentation.py#L30-L74)
 ```python
   30 def build_presentation(
   31     tokenizer,
@@ -1566,7 +1600,7 @@ The prompt follows verbatim, with no chat template.
  488         ]
  489         return [frames[index] for index in indices], block_timestamps
 ```
-📍 [`src/h3mlx/presentation.py:12-27`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/presentation.py#L12-L27)
+📍 [`src/h3mlx/presentation.py:12-27`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/presentation.py#L12-L27)
 ```python
   12 def sample_video_condition_frames(num_frames: int, fps: float, sample_fps: float, temporal_patch: int):
   13     """Frame indices the conditioner reads (every fps/sample_fps-th, deduplicated) and one timestamp per merged block
@@ -1643,32 +1677,32 @@ token count per block:
  540
  541         return vision_inputs, image_token_counts, video_block_token_counts, video_block_timestamps
 ```
-📍 [`src/h3mlx/pipeline.py:155-178`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/pipeline.py#L155-L178)
+📍 [`src/h3mlx/pipeline.py:159-182`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/pipeline.py#L159-L182)
 ```python
- 155 def vision_features(c: Components, refs):
- 156     proc = c.processor
- 157     merge = proc.image_processor.merge_size**2
- 158     vision, img_counts, vid_counts, vid_ts = {}, [], [], []
- 159     images = [r.image for r in refs if r.kind == "image"]
- 160     if images:
- 161         f = proc.image_processor(images=images, return_tensors="np")
- 162         vision["pixel_values"], vision["image_grid_thw"] = f["pixel_values"], f["image_grid_thw"]
- 163         img_counts = [int(np.prod(g)) // merge for g in f["image_grid_thw"]]
- 164     videos = [r for r in refs if r.kind == "video"]
- 165     if videos:
- 166         tp = proc.video_processor.temporal_patch_size
- 167         sampled = []
- 168         for r in videos:
- 169             idx, ts = sample_video_condition_frames(r.frames.shape[0], float(R.FPS), c.video_sample_fps, tp)
- 170             sampled.append(np.stack([r.frames[i] for i in idx]))
- 171             vid_ts.append(ts)
- 172         f = proc.video_processor(videos=sampled, do_sample_frames=False, return_tensors="np")
- 173         vision["pixel_values_videos"], vision["video_grid_thw"] = f["pixel_values_videos"], f["video_grid_thw"]
- 174         vid_counts = [int(g[1]) * int(g[2]) // merge for g in f["video_grid_thw"]]
- 175         for ts, g in zip(vid_ts, f["video_grid_thw"]):
- 176             if int(g[0]) != len(ts):
- 177                 raise ValueError(f"processor made {int(g[0])} video blocks, presentation labels {len(ts)}")
- 178     return vision, img_counts, vid_counts, vid_ts
+ 159 def vision_features(c: Components, refs):
+ 160     proc = c.processor
+ 161     merge = proc.image_processor.merge_size**2
+ 162     vision, img_counts, vid_counts, vid_ts = {}, [], [], []
+ 163     images = [r.image for r in refs if r.kind == "image"]
+ 164     if images:
+ 165         f = proc.image_processor(images=images, return_tensors="np")
+ 166         vision["pixel_values"], vision["image_grid_thw"] = f["pixel_values"], f["image_grid_thw"]
+ 167         img_counts = [int(np.prod(g)) // merge for g in f["image_grid_thw"]]
+ 168     videos = [r for r in refs if r.kind == "video"]
+ 169     if videos:
+ 170         tp = proc.video_processor.temporal_patch_size
+ 171         sampled = []
+ 172         for r in videos:
+ 173             idx, ts = sample_video_condition_frames(r.frames.shape[0], float(R.FPS), c.video_sample_fps, tp)
+ 174             sampled.append(np.stack([r.frames[i] for i in idx]))
+ 175             vid_ts.append(ts)
+ 176         f = proc.video_processor(videos=sampled, do_sample_frames=False, return_tensors="np")
+ 177         vision["pixel_values_videos"], vision["video_grid_thw"] = f["pixel_values_videos"], f["video_grid_thw"]
+ 178         vid_counts = [int(g[1]) * int(g[2]) // merge for g in f["video_grid_thw"]]
+ 179         for ts, g in zip(vid_ts, f["video_grid_thw"]):
+ 180             if int(g[0]) != len(ts):
+ 181                 raise ValueError(f"processor made {int(g[0])} video blocks, presentation labels {len(ts)}")
+ 182     return vision, img_counts, vid_counts, vid_ts
 ```
 
 **Running the encoder.** diffusers runs transformers' Qwen3-VL to the end and reads `hidden_states[50]`. The port asks
@@ -1772,7 +1806,7 @@ mlx-vlm's model to stop after layer 50 without the final norm, through the `enco
  184             apply_final_norm=False,
  185         )
 ```
-📍 [`src/h3mlx/load.py:171-210`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/load.py#L171-L210)
+📍 [`src/h3mlx/load.py:171-210`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/load.py#L171-L210)
 ```python
  171 def load_text_encoder(d, keep_layers: int = 50, dtype=None):
  172     """mlx-vlm Qwen3-VL from the release's `text_encoder/`, with only decoder layers [0, keep_layers) and no lm_head.
@@ -1824,7 +1858,7 @@ for every shard.
 `staged_text_encoder` loads, encodes and drops its own references. It does not unload anything else. To keep the text
 encoder and the transformer from being resident together, leave the transformer unevaluated until the text is done:
 
-📍 [`src/h3mlx/load.py:279-293`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/load.py#L279-L293)
+📍 [`src/h3mlx/load.py:279-293`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/load.py#L279-L293)
 ```python
  279 def staged_text_encoder(d, keep_layers: int = 50, dtype=None):
  280     """An `encode(token_ids, vision_inputs)` that loads the text encoder, runs it, and drops its own references before
@@ -1869,7 +1903,7 @@ encoder and the transformer from being resident together, leave the transformer 
   64             hidden_states = F.pad(hidden_states, (0, 0, 0, 0, self.temporal_padding, 0), mode="constant")
   65         return F.conv3d(hidden_states, self.weight, self.bias, stride=self.stride, padding=0, dilation=self.dilation)
 ```
-📍 [`src/h3mlx/vae_ops.py:25-41`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/vae_ops.py#L25-L41)
+📍 [`src/h3mlx/vae_ops.py:25-41`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/vae_ops.py#L25-L41)
 ```python
   25 def causal_conv3d(
   26     x: mx.array,
@@ -1889,7 +1923,7 @@ encoder and the transformer from being resident together, leave the transformer 
   40     y = mx.conv3d(x, w, stride=stride, padding=0)
   41     return y + b if b is not None else y
 ```
-📍 [`src/h3mlx/vae_ops.py:15-22`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/vae_ops.py#L15-L22)
+📍 [`src/h3mlx/vae_ops.py:15-22`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/vae_ops.py#L15-L22)
 ```python
   15 def reflect_pad(x: mx.array, axis: int, before: int, after: int) -> mx.array:
   16     """torch F.pad(mode="reflect") along one axis (edge sample not repeated)."""
@@ -1911,7 +1945,7 @@ encoder and the transformer from being resident together, leave the transformer 
   79         hidden_states = hidden_states.view(batch_size, num_frames, num_channels, height, width)
   80         return hidden_states.permute(0, 2, 1, 3, 4).contiguous()
 ```
-📍 [`src/h3mlx/vae_ops.py:44-52`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/vae_ops.py#L44-L52)
+📍 [`src/h3mlx/vae_ops.py:44-52`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/vae_ops.py#L44-L52)
 ```python
   44 def group_norm_per_frame(x: mx.array, groups: int, weight: mx.array, bias: mx.array, eps: float) -> mx.array:
   45     """MiniMaxH3VideoGroupNorm: GroupNorm with statistics per (batch, frame), never across frames. Biased variance,
@@ -1958,7 +1992,7 @@ public `encode` pads it.
  801             moments = moments[:, :, : -self.config.token_drop]
  802         return moments
 ```
-📍 [`src/h3mlx/vae.py:167-182`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/vae.py#L167-L182)
+📍 [`src/h3mlx/vae.py:167-182`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/vae.py#L167-L182)
 ```python
  167     def encode_moments(self, x):
  168         """Pixels (B, F, H, W, 3) -> moments (B, F', H', W', 2 * latent). One frame: spatial encoder alone."""
@@ -2008,7 +2042,7 @@ holds all of their graphs at once. Tiles are blended linearly across each overla
  676             tile_start_indices.append(tile_start_indices[-1] + tile_size - overlaps[i])
  677         return tile_start_indices, [tile_size] * num_tiles, overlaps
 ```
-📍 [`src/h3mlx/vae.py:77-90`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/vae.py#L77-L90)
+📍 [`src/h3mlx/vae.py:77-90`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/vae.py#L77-L90)
 ```python
   77 def split_tiles(length: int, tile: int, min_overlap: int, ratio: int):
   78     if tile >= length:
@@ -2052,7 +2086,7 @@ holds all of their graphs at once. Tiles are blended linearly across each overla
  743         latent_x_overlaps = [overlap // self.spatial_compression_ratio for overlap in x_overlaps]
  744         return self._stitch_tiles(rows, latent_y_overlaps, latent_x_overlaps)
 ```
-📍 [`src/h3mlx/vae.py:156-165`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/vae.py#L156-L165)
+📍 [`src/h3mlx/vae.py:156-165`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/vae.py#L156-L165)
 ```python
  156     def encode_clip(self, x):
  157         c = self.cfg
@@ -2089,7 +2123,7 @@ holds all of their graphs at once. Tiles are blended linearly across each overla
  718             result_rows.append(torch.cat(result_row, dim=-1))
  719         return torch.cat(result_rows, dim=-2)
 ```
-📍 [`src/h3mlx/vae.py:113-128`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/vae.py#L113-L128)
+📍 [`src/h3mlx/vae.py:113-128`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/vae.py#L113-L128)
 ```python
  113 def stitch_tiles(tiles, h_overlaps, w_overlaps, h_axis=2, w_axis=3):
  114     rows = []
@@ -2130,7 +2164,7 @@ holds all of their graphs at once. Tiles are blended linearly across each overla
  696         slice_rest[dim] = slice(blend_extent, None)
  697         return torch.cat([blended, b[tuple(slice_rest)]], dim=dim)
 ```
-📍 [`src/h3mlx/vae.py:99-110`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/vae.py#L99-L110)
+📍 [`src/h3mlx/vae.py:99-110`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/vae.py#L99-L110)
 ```python
   99 def blend(a: mx.array, b: mx.array, extent: int, axis: int) -> mx.array:
  100     """Linear cross-fade of a's tail into b's head over `extent` along `axis`; ramp built in b's dtype."""
@@ -2201,7 +2235,7 @@ holds all of their graphs at once. Tiles are blended linearly across each overla
  852             dec = dec[:, :, :-pad_frames]
  853         return dec
 ```
-📍 [`src/h3mlx/vae.py:210-244`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/vae.py#L210-L244)
+📍 [`src/h3mlx/vae.py:210-244`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/vae.py#L210-L244)
 ```python
  210     def decode(self, z):
  211         """Latents (B, F, H, W, latent) -> pixels (B, frames, H*r, W*r, 3), chunked and cross-faded like `_decode`.
@@ -2258,7 +2292,7 @@ by learned layer scales:
  396         hidden_states = hidden_states + self.ff(norm_hidden_states) * self.scale2
  397         return hidden_states
 ```
-📍 [`src/h3mlx/vae_ops.py:177-185`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/vae_ops.py#L177-L185)
+📍 [`src/h3mlx/vae_ops.py:177-185`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/vae_ops.py#L177-L185)
 ```python
  177 def vit_block(x: mx.array, p: dict, heads: int, eps: float, rotary) -> mx.array:
  178     """Norms in float32, residual stream float32, attention/FF at the projections' dtype, layer scales."""
@@ -2327,7 +2361,7 @@ by learned layer scales:
  501             width * patch_size,
  502         )
 ```
-📍 [`src/h3mlx/vae_ops.py:188-208`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/vae_ops.py#L188-L208)
+📍 [`src/h3mlx/vae_ops.py:188-208`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/vae_ops.py#L188-L208)
 ```python
  188 def vit_decoder(
  189     z: mx.array, p: dict, num_layers: int, heads: int, patch_size: int, patch_size_t: int, out_channels: int,
@@ -2397,7 +2431,7 @@ by learned layer scales:
  135     latents = latents.to(torch.float16).float().cpu()
  136     return (latents - latents_mean) / latents_std
 ```
-📍 [`src/h3mlx/vae.py:253-264`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/vae.py#L253-L264)
+📍 [`src/h3mlx/vae.py:253-264`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/vae.py#L253-L264)
 ```python
  253 def encode_condition(vae: VideoVAE, pixels_u8: mx.array, pixel_mean, pixel_std, latents_mean, latents_std, noise_fn,
  254                      float16_round: bool = True):
@@ -2490,35 +2524,35 @@ become 22, not the nearer 39). A clip under 22 frames is kept whole, since the s
  769         self.set_block_state(state, block_state)
  770         return components, state
 ```
-📍 [`src/h3mlx/pipeline.py:181-205`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/pipeline.py#L181-L205)
+📍 [`src/h3mlx/pipeline.py:185-209`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/pipeline.py#L185-L209)
 ```python
- 181 def encode_references(c: Components, refs):
- 182     cond, audio_rows = [], []
- 183     a_mean = mx.array(c.audio_latents_mean)
- 184     a_std = mx.array(c.audio_latents_std)
- 185     for r in refs:
- 186         if r.kind in ("image", "video"):
- 187             if r.kind == "image":
- 188                 px = np.asarray(r.image)[None, None]  # (1, 1, H, W, 3)
- 189             else:
- 190                 n = r.frames.shape[0]
- 191                 n = max(1, (n - R.LATENTS_PER_CHUNK) // R.FRAMES_PER_CHUNK) * R.FRAMES_PER_CHUNK + R.LATENTS_PER_CHUNK
- 192                 px = r.frames[:n][None]
- 193             fresh = Noise(ENCODE_SEED)  # a fresh seed-42 generator per condition, as the release does
- 194
- 195             def noise_cl(shape_cl, fresh=fresh):  # torch draws (B, C, F, H, W); hand back channels-last
- 196                 b, f, h, w, ch = shape_cl
- 197                 return mx.array(fresh((b, ch, f, h, w)).transpose(0, 2, 3, 4, 1))
+ 185 def encode_references(c: Components, refs):
+ 186     cond, audio_rows = [], []
+ 187     a_mean = mx.array(c.audio_latents_mean)
+ 188     a_std = mx.array(c.audio_latents_std)
+ 189     for r in refs:
+ 190         if r.kind in ("image", "video"):
+ 191             if r.kind == "image":
+ 192                 px = np.asarray(r.image)[None, None]  # (1, 1, H, W, 3)
+ 193             else:
+ 194                 n = r.frames.shape[0]
+ 195                 n = max(1, (n - R.LATENTS_PER_CHUNK) // R.FRAMES_PER_CHUNK) * R.FRAMES_PER_CHUNK + R.LATENTS_PER_CHUNK
+ 196                 px = r.frames[:n][None]
+ 197             fresh = Noise(ENCODE_SEED)  # a fresh seed-42 generator per condition, as the release does
  198
- 199             cond.append(encode_condition(c.vae, mx.array(px), PIXEL_MEAN, PIXEL_STD, c.vae_latents_mean,
- 200                                          c.vae_latents_std, noise_cl))
- 201         if r.has_audio:
- 202             wave = mx.array(r.audio[:, :, None])  # (2, samples, 1): stereo channels as two batch items
- 203             lat = c.audio_vae.encode_mean(wave)  # (2, frames, 32)
- 204             audio_rows.append(((lat - a_mean) / a_std).reshape(-1, lat.shape[-1]))
- 205     return cond, audio_rows
+ 199             def noise_cl(shape_cl, fresh=fresh):  # torch draws (B, C, F, H, W); hand back channels-last
+ 200                 b, f, h, w, ch = shape_cl
+ 201                 return mx.array(fresh((b, ch, f, h, w)).transpose(0, 2, 3, 4, 1))
+ 202
+ 203             cond.append(encode_condition(c.vae, mx.array(px), PIXEL_MEAN, PIXEL_STD, c.vae_latents_mean,
+ 204                                          c.vae_latents_std, noise_cl))
+ 205         if r.has_audio:
+ 206             wave = mx.array(r.audio[:, :, None])  # (2, samples, 1): stereo channels as two batch items
+ 207             lat = c.audio_vae.encode_mean(wave)  # (2, frames, 32)
+ 208             audio_rows.append(((lat - a_mean) / a_std).reshape(-1, lat.shape[-1]))
+ 209     return cond, audio_rows
 ```
-📍 [`src/h3mlx/audio_vae.py:202-209`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/audio_vae.py#L202-L209)
+📍 [`src/h3mlx/audio_vae.py:202-209`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/audio_vae.py#L202-L209)
 ```python
  202     def encode_mean(self, wave: mx.array) -> mx.array:
  203         """(B, samples, 1) mono -> posterior mean (B, samples / hop, latent_channels); right-pads to the hop."""
@@ -2545,7 +2579,7 @@ MLX's grouped `conv_transpose1d` for the upsampling and reads the Kaiser filters
  190         )
  191         return hidden_states[..., self.pad_left : -self.pad_right]
 ```
-📍 [`src/h3mlx/audio_vae.py:73-82`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/audio_vae.py#L73-L82)
+📍 [`src/h3mlx/audio_vae.py:73-82`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/audio_vae.py#L73-L82)
 ```python
   73 def upsample(x, filt: mx.array, ratio: int):
   74     """ratio * conv_transpose1d(replicate-pad(x, pad), filter, stride=ratio, groups=C), then crop."""
@@ -2558,7 +2592,7 @@ MLX's grouped `conv_transpose1d` for the upsampling and reads the Kaiser filters
   81     y = ratio * mx.conv_transpose1d(x, _depthwise(filt, c), stride=ratio, groups=c)
   82     return y[:, pad_left : y.shape[1] - pad_right]
 ```
-📍 [`src/h3mlx/audio_vae.py:85-90`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/audio_vae.py#L85-L90)
+📍 [`src/h3mlx/audio_vae.py:85-90`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/audio_vae.py#L85-L90)
 ```python
   85 def activation1d(x, p, ratio: int = 2):
   86     """Alias-free SnakeBeta: upsample x2, activate, low-pass downsample x2. Filters are the checkpoint's buffers
@@ -2598,7 +2632,7 @@ dimension:
  337         hidden_states = F.adaptive_avg_pool1d(hidden_states, attn.out_dim)
  338         return attn.proj(hidden_states)
 ```
-📍 [`src/h3mlx/audio_vae.py:151-158`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/audio_vae.py#L151-L158)
+📍 [`src/h3mlx/audio_vae.py:151-158`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/audio_vae.py#L151-L158)
 ```python
  151 def causal_attention(x, p, heads, out_dim):
  152     b, n, c = x.shape
@@ -2612,7 +2646,7 @@ dimension:
 
 **Weights.** Weight-norm pairs are folded once. The transposed-convolution weights get their own layout rule:
 
-📍 [`src/h3mlx/audio_vae.py:17-31`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/audio_vae.py#L17-L31)
+📍 [`src/h3mlx/audio_vae.py:17-31`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/audio_vae.py#L17-L31)
 ```python
   17 def fold_weight_norm(sd: dict) -> dict:
   18     """torch.nn.utils.weight_norm (dim=0): weight = g * v / ||v|| with the norm over every axis but 0."""
@@ -2630,7 +2664,7 @@ dimension:
   30             out[k] = np.asarray(v)
   31     return out
 ```
-📍 [`src/h3mlx/audio_vae.py:34-42`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/audio_vae.py#L34-L42)
+📍 [`src/h3mlx/audio_vae.py:34-42`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/audio_vae.py#L34-L42)
 ```python
   34 def to_mlx_layout(sd: dict, transpose_conv_prefixes=("decoder.ups.",)) -> dict:
   35     """numpy torch-layout weights -> MLX arrays in MLX conv layout. 3-D `weight`s are convs."""
@@ -2665,7 +2699,10 @@ This section is a partial tour. The full DAC encoder and BigVGAN decoder are `en
 - audio cannot be the only reference.
 
 It then resolves the canvas (by default 1344×768), aligns the frame count to `17n + 5`, and normalises the media:
-images to their own 2048 px short edge, videos onto 24 fps and their own canvas, audio onto 32 kHz.
+images to their own 2048 px short edge, videos onto 24 fps and their own canvas, audio onto 32 kHz. The image rule
+is the release's; `reference_resize = "match"` swaps in the one LightX2V's Turbo LoRAs were trained with: the
+reference's pixel area scaled to the canvas's, the scale capped at 1 before both axes round to multiples of 32 (so a
+512×288 image on the default canvas stays 512×288), `docs/porting-turbo.md` §3.
 
 **Accepted inputs differ.** The port accepts PIL images, uint8 numpy video `(T, H, W, 3)` and numpy audio
 `(channels, samples)`. diffusers also accepts tensors and other array layouts, and lets the caller supply their own
@@ -2810,46 +2847,49 @@ latents; the port does not.
  521         self.set_block_state(state, block_state)
  522         return components, state
 ```
-📍 [`src/h3mlx/pipeline.py:115-152`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/pipeline.py#L115-L152)
+📍 [`src/h3mlx/pipeline.py:116-156`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/pipeline.py#L116-L156)
 ```python
- 115 def setup(c: Components, references, height, width, num_frames):
- 116     """`MiniMaxH3Ref2VASetupStep`: validate, resolve the canvas and frame count, normalise references in order."""
- 117     m = c.canvas_multiple
- 118     if (height is None) != (width is None):
- 119         raise ValueError("height and width have to be passed together, or neither of them")
- 120     if height is not None and (height % m or width % m):
- 121         raise ValueError(f"height and width must be multiples of {m}, got {height}x{width}")
- 122     if not references:
- 123         raise ValueError("ref2va needs at least one reference")
- 124     kinds = [getattr(r, "kind", None) for r in references]
- 125     if any(k not in ("image", "video", "audio") for k in kinds):
- 126         raise ValueError(f"references must be ImageRef, VideoRef or AudioRef, got kinds {kinds}")
- 127     for kind, limit in (("image", MAX_IMAGES), ("video", MAX_VIDEOS), ("audio", MAX_AUDIOS)):
- 128         if kinds.count(kind) > limit:
- 129             raise ValueError(f"at most {limit} {kind} references, got {kinds.count(kind)}")
- 130     if len(kinds) > MAX_REFERENCES:
- 131         raise ValueError(f"at most {MAX_REFERENCES} references in total, got {len(kinds)}")
- 132     if set(kinds) == {"audio"}:
- 133         raise ValueError("an audio reference has to be paired with at least one image or video reference")
- 134     if height is None:
- 135         height, width = R.resolve_canvas_size(16, 9, m, c.canvas_short_edge, c.canvas_max_pixels)
- 136     num_frames = R.align_num_frames(num_frames)
- 137     if not 5.0 <= num_frames / R.FPS <= 15.0:
- 138         raise ValueError(f"duration must be 5-15 s at 24 fps, got {num_frames} frames")
- 139     out = []
- 140     for r in references:
- 141         wave = None
- 142         if r.has_audio:
- 143             wave = _normalize_audio(r.audio, r.sample_rate or c.audio_sampling_rate, c.audio_sampling_rate, num_frames / R.FPS)
- 144         if r.kind == "image":
- 145             out.append(ImageRef(R.normalize_image(r.image, c.reference_image_short_edge, m)))
- 146         elif r.kind == "video":
- 147             frames = R.normalize_video_frames(r.frames, float(r.fps), num_frames, m, c.canvas_short_edge,
- 148                                               c.canvas_max_pixels)
- 149             out.append(VideoRef(frames, float(R.FPS), wave, None if wave is None else c.audio_sampling_rate))
- 150         else:
- 151             out.append(AudioRef(wave, c.audio_sampling_rate))
- 152     return height, width, num_frames, out
+ 116 def setup(c: Components, references, height, width, num_frames):
+ 117     """`MiniMaxH3Ref2VASetupStep`: validate, resolve the canvas and frame count, normalise references in order."""
+ 118     m = c.canvas_multiple
+ 119     if (height is None) != (width is None):
+ 120         raise ValueError("height and width have to be passed together, or neither of them")
+ 121     if height is not None and (height % m or width % m):
+ 122         raise ValueError(f"height and width must be multiples of {m}, got {height}x{width}")
+ 123     if not references:
+ 124         raise ValueError("ref2va needs at least one reference")
+ 125     kinds = [getattr(r, "kind", None) for r in references]
+ 126     if any(k not in ("image", "video", "audio") for k in kinds):
+ 127         raise ValueError(f"references must be ImageRef, VideoRef or AudioRef, got kinds {kinds}")
+ 128     for kind, limit in (("image", MAX_IMAGES), ("video", MAX_VIDEOS), ("audio", MAX_AUDIOS)):
+ 129         if kinds.count(kind) > limit:
+ 130             raise ValueError(f"at most {limit} {kind} references, got {kinds.count(kind)}")
+ 131     if len(kinds) > MAX_REFERENCES:
+ 132         raise ValueError(f"at most {MAX_REFERENCES} references in total, got {len(kinds)}")
+ 133     if set(kinds) == {"audio"}:
+ 134         raise ValueError("an audio reference has to be paired with at least one image or video reference")
+ 135     if height is None:
+ 136         height, width = R.resolve_canvas_size(16, 9, m, c.canvas_short_edge, c.canvas_max_pixels)
+ 137     num_frames = R.align_num_frames(num_frames)
+ 138     if not 5.0 <= num_frames / R.FPS <= 15.0:
+ 139         raise ValueError(f"duration must be 5-15 s at 24 fps, got {num_frames} frames")
+ 140     if c.reference_resize not in ("short-edge", "match"):
+ 141         raise ValueError(f"reference_resize must be 'short-edge' or 'match', got {c.reference_resize!r}")
+ 142     out = []
+ 143     for r in references:
+ 144         wave = None
+ 145         if r.has_audio:
+ 146             wave = _normalize_audio(r.audio, r.sample_rate or c.audio_sampling_rate, c.audio_sampling_rate, num_frames / R.FPS)
+ 147         if r.kind == "image":
+ 148             canvas = (width, height) if c.reference_resize == "match" else None
+ 149             out.append(ImageRef(R.normalize_image(r.image, c.reference_image_short_edge, m, match_canvas=canvas)))
+ 150         elif r.kind == "video":
+ 151             frames = R.normalize_video_frames(r.frames, float(r.fps), num_frames, m, c.canvas_short_edge,
+ 152                                               c.canvas_max_pixels)
+ 153             out.append(VideoRef(frames, float(R.FPS), wave, None if wave is None else c.audio_sampling_rate))
+ 154         else:
+ 155             out.append(AudioRef(wave, c.audio_sampling_rate))
+ 156     return height, width, num_frames, out
 ```
 
 **Noise draws** come from one generator in a fixed order: each condition, then the target video tensor, then the
@@ -2937,23 +2977,23 @@ target audio rows. That order is part of what a seed reproduces:
  897         self.set_block_state(state, block_state)
  898         return components, state
 ```
-📍 [`src/h3mlx/pipeline.py:268-282`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/pipeline.py#L268-L282)
+📍 [`src/h3mlx/pipeline.py:275-289`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/pipeline.py#L275-L289)
 ```python
- 268     gen = Noise(seed)
- 269     patch = tuple(c.dit_cfg["patch_size"])
- 270     rows = []
- 271     for x in cond:  # one draw per condition, packed order, then held at t = 0.999
- 272         b, f, h, w, ch = x.shape
- 273         nz = mx.array(gen((b, ch, f, h, w)).transpose(0, 2, 3, 4, 1))
- 274         t32 = np.float32(NOISE_AUG)  # scale_noise: t * x + (1 - t) * noise, both factors in float32
- 275         noised = mx.array(t32) * x + mx.array(np.float32(1) - t32) * nz
- 276         rows.append(ops.patchify(noised.transpose(0, 4, 1, 2, 3), patch))
- 277     lat_ch = c.dit_cfg["in_channels"]
- 278     target = mx.array(gen((1, lat_ch, lf, lh, lw)))
- 279     rows.append(ops.patchify(target, patch))
- 280     video_rows = mx.concatenate(rows)
- 281     audio_ch = c.dit_cfg["audio_in_channels"]
- 282     audio_rows = mx.concatenate(ref_audio + [mx.array(gen((na * AUDIO_CHANNELS, audio_ch)))])
+ 275     gen = Noise(seed)
+ 276     patch = tuple(c.dit_cfg["patch_size"])
+ 277     rows = []
+ 278     for x in cond:  # one draw per condition, packed order, then held at t = 0.999
+ 279         b, f, h, w, ch = x.shape
+ 280         nz = mx.array(gen((b, ch, f, h, w)).transpose(0, 2, 3, 4, 1))
+ 281         t32 = np.float32(NOISE_AUG)  # scale_noise: t * x + (1 - t) * noise, both factors in float32
+ 282         noised = mx.array(t32) * x + mx.array(np.float32(1) - t32) * nz
+ 283         rows.append(ops.patchify(noised.transpose(0, 4, 1, 2, 3), patch))
+ 284     lat_ch = c.dit_cfg["in_channels"]
+ 285     target = mx.array(gen((1, lat_ch, lf, lh, lw)))
+ 286     rows.append(ops.patchify(target, patch))
+ 287     video_rows = mx.concatenate(rows)
+ 288     audio_ch = c.dit_cfg["audio_in_channels"]
+ 289     audio_rows = mx.concatenate(ref_audio + [mx.array(gen((na * AUDIO_CHANNELS, audio_ch)))])
 ```
 
 **After denoising**, diffusers splits it into three steps:
@@ -3047,16 +3087,16 @@ The port does all three in one block:
  255         self.set_block_state(state, block_state)
  256         return components, state
 ```
-📍 [`src/h3mlx/pipeline.py:216-223`](https://github.com/sublimator/minimax-h3-mlx/blob/2bc9db813a91291e11fa0aeaa81ab0544715fcaf/src/h3mlx/pipeline.py#L216-L223)
+📍 [`src/h3mlx/pipeline.py:220-227`](https://github.com/sublimator/minimax-h3-mlx/blob/4fbf9803dfe01fdda9f3d8b55521198db374a948/src/h3mlx/pipeline.py#L220-L227)
 ```python
- 216     v_lat = ops.unpatchify(video_rows[ncv:], lat_ch, lf, lh, lw, patch)  # (1, C, F, H, W)
- 217     v_lat = v_lat.transpose(0, 2, 3, 4, 1) * mx.array(c.vae_latents_std) + mx.array(c.vae_latents_mean)
- 218     px = c.vae.decode(v_lat)[0]  # (frames, H, W, 3)
- 219     video = mx.clip(px * mx.array(PIXEL_STD) + mx.array(PIXEL_MEAN), 0.0, 1.0)
- 220
- 221     a_lat = audio_rows[nca:].reshape(AUDIO_CHANNELS, na, audio_ch)
- 222     a_lat = a_lat * mx.array(c.audio_latents_std) + mx.array(c.audio_latents_mean)
- 223     audio = c.audio_vae.decode(a_lat)[:, :, 0]  # (2, samples)
+ 220     v_lat = ops.unpatchify(video_rows[ncv:], lat_ch, lf, lh, lw, patch)  # (1, C, F, H, W)
+ 221     v_lat = v_lat.transpose(0, 2, 3, 4, 1) * mx.array(c.vae_latents_std) + mx.array(c.vae_latents_mean)
+ 222     px = c.vae.decode(v_lat)[0]  # (frames, H, W, 3)
+ 223     video = mx.clip(px * mx.array(PIXEL_STD) + mx.array(PIXEL_MEAN), 0.0, 1.0)
+ 224
+ 225     a_lat = audio_rows[nca:].reshape(AUDIO_CHANNELS, na, audio_ch)
+ 226     a_lat = a_lat * mx.array(c.audio_latents_std) + mx.array(c.audio_latents_mean)
+ 227     audio = c.audio_vae.decode(a_lat)[:, :, 0]  # (2, samples)
 ```
 
 **End-to-end test.** `tests/test_pipeline_e2e.py` runs one whole ref2va request through diffusers' own
@@ -3074,15 +3114,20 @@ for audio. This is one tiny f32 configuration, not the bf16 release.
 ## 9. What is not ported, or not yet
 
 - **LoRA.** diffusers' generic MiniMax H3 LoRA loader (which routes each LoRA to `transformer` or `transformer_ref`)
-  is not ported. One specific LoRA is: HyperFlow, Video Rebirth's 8-step LoRA, with its two-time embedder and fixed
-  grid; see `docs/porting-hyperflow.md`. Its hook is `ops.plinear`: every targeted linear adds a LoRA when the weight
-  dict carries `<name>.lora_A.weight` / `.lora_B.weight`, and without them it is exactly `linear(x, p[name + ".weight"], p[name + ".bias"] if bias else
-  None)`, the call §2's code made before HyperFlow. Every `Linear` of the transformer now goes through `plinear`. A
+  is not ported. Three specific few-step adapters are: HyperFlow, Video Rebirth's 8-step LoRA, with its two-time
+  embedder and fixed grid (`docs/porting-hyperflow.md`); PAI's PDD, a LoRA plus parallel output heads
+  (`docs/porting-pdd.md`); and LightX2V's Turbo, a plain PEFT LoRA (`docs/porting-turbo.md`). Each is attached to
+  `transformer_ref` by the ref2va run script; none routes between partitions. Their hook is `ops.plinear`: a linear
+  adds a LoRA when the weight dict carries `<name>.lora_A.weight` / `.lora_B.weight` (with an optional
+  `<name>.lora_scaling`), or, for named and stacked adapters, a `<name>.lora_adapters` list naming them. Without any of
+  these it is exactly `linear(x, p[name + ".weight"], p[name + ".bias"] if bias else None)`, the call §2's code made
+  before HyperFlow. Every `Linear` of the transformer now goes through `plinear`. A
   HyperFlow file may target the attention, feed-forward and time-embedder linears only (`hyperflow.wired_shapes`) and
-  is refused if it names any other. General adapters, in diffusers' file format, are read by `h3mlx.lora`
+  is refused if it names any other. General adapters (diffusers' file format, PEFT's own state dict, and the original
+  checkpoint's names as Kohya, DiffSynth and musubi-tuner write them) are read by `h3mlx.lora`
   (`docs/porting-lora-training.md`), which does not route between `transformer` and `transformer_ref`: the caller
   attaches an adapter to the weights it means.
-- **Speedups.** Sparse attention is not ported: a dense bf16 baseline comes first. Weight quantization exists
+- **Speedups.** Sparse attention is ported (NVIDIA's Sol-Attn, `docs/porting-sol-attn.md`); dense stays the default. Weight quantization exists
   (`load.quantize_transformer`, `ops.QuantizedWeight`) and P-H3-Image's run script uses it (`--quantize`; see
   `docs/porting-p-h3-image.md`); `ref2va` and its script don't yet.
 - **Caller-supplied inputs.** diffusers accepts caller-supplied latents and tensor inputs; the port takes the input
@@ -3090,7 +3135,8 @@ for audio. This is one tiny f32 configuration, not the bf16 release.
 - **t2va and fl2va pipelines.** Their packers and ops are here and tested (`build_packed_sequence`); only ref2va is
   assembled end to end.
 - **Real weights.** Everything above was checked with tiny random weights and the release's configs, index, tokenizer
-  and processor. The released weights have run once end to end on an M3 Ultra (256 GB): run-001, 512×288, 124 frames, 49 calls,
-  1,014 s, with the reference image at a 512 px short edge (off-spec; the release normalises to 2048). It made a clip
-  judged coherent by eye. Quality against diffusers' own output on the same
+  and processor. The released weights first ran end to end on an M3 Ultra (256 GB) as run-001: 512×288, 124 frames,
+  49 calls, 1,014 s, with the reference image at a 512 px short edge (off-spec; the release normalises to 2048). It
+  made a clip judged coherent by eye. Many runs have followed (the README's table; the native dense and sparse A/B in
+  `docs/porting-sol-attn.md` §10). Quality against diffusers' own output on the same
   inputs is not measured.
