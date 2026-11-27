@@ -105,10 +105,15 @@ def denoise(
     on_step=None,
     cache: "ops.ModulationCache | None" = None,
     check_finite: bool = False,
+    attention=None,
+    heads=None,
 ):
     """video_rows (n_video, patch_dim) with conditioning rows first; audio_rows (n_audio, audio_ch) with reference rows
     first; prompt_embeds (1, n_text, text_dim). Returns the final (video_rows, audio_rows). With `cache`
-    (`ops.ModulationCache` built from `schedule_calls`), the AdaLN projections are not evaluated per step."""
+    (`ops.ModulationCache` built from `schedule_calls`), the AdaLN projections are not evaluated per step. With
+    `attention` (e.g. `sparse.H3SparseAttention`), each call starts with `attention.begin_call(i, calls, layout)`,
+    which returns the per-block attention `dit_forward` uses. With `heads` (`pdd.Heads`), each call starts with
+    `heads.begin_call(i, params)`, which writes that call's fused output heads into `params`."""
     lay = {
         "token_tags": mx.array(layout.token_tags),
         "position_ids": mx.array(layout.position_ids.astype(np.float32)),
@@ -118,6 +123,16 @@ def denoise(
     }
     ncv, nca = layout.num_condition_video_rows, layout.num_condition_audio_rows
     vts, ats = schedules.video_timesteps, schedules.audio_timesteps
+    has_pdd = "proj_out.pdd_weight" in params
+    if heads is None and has_pdd:
+        raise ValueError("these weights carry PDD's parallel heads: pass the `heads` pdd.load returned")
+    if heads is not None:
+        if not has_pdd:
+            raise ValueError("`heads` without PDD weights: attach the file with pdd.load / pdd.attach")
+        if len(vts) != heads.meta.nfe:
+            raise ValueError(f"PDD runs {heads.meta.nfe} calls; this schedule has {len(vts)} "
+                             f"(build it with meta.schedules())")
+        params = dict(params)  # each call's fused heads go into this copy, not the caller's weights
     for i, (t, ta) in enumerate(zip(vts, ats)):
         cond_t = max(float(t), KEYFRAME_NOISE_AUG)
         if schedules.two_time:
@@ -127,10 +142,15 @@ def denoise(
         else:
             uniq, inv = row_timesteps(layout, float(t), float(ta), cond_t, 1.0)
             endpoint = None
+        if heads is not None:  # PDD: this call's fused output heads
+            heads.begin_call(i, params)
+        #@@start sparse-hook
+        attend_for = None if attention is None else attention.begin_call(i, len(vts), layout)
         v_pred, a_pred = ops.dit_forward(
             params, cfg, video_rows[None], audio_rows[None], prompt_embeds, mx.array(uniq), mx.array(inv), **lay,
-            cache=cache, endpoint=endpoint,
+            cache=cache, endpoint=endpoint, attend_for=attend_for,
         )
+        #@@end sparse-hook
         new_v = ops.flow_step(v_pred[0, ncv:].astype(mx.float32), float(t), video_rows[ncv:],
                               float(schedules.video_sigmas[i]), float(schedules.video_sigmas[i + 1]))
         new_a = ops.flow_step(a_pred[0, nca:].astype(mx.float32), float(ta), audio_rows[nca:],

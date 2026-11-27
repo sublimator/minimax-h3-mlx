@@ -63,9 +63,30 @@ def image_reference_size(width: int, height: int, short_edge=REFERENCE_IMAGE_SHO
     return max(multiple, round(width * s / multiple) * multiple), max(multiple, round(height * s / multiple) * multiple)
 
 
-def normalize_image(image: Image.Image, short_edge=REFERENCE_IMAGE_SHORT_EDGE, multiple=CANVAS_MULTIPLE) -> Image.Image:
+def image_reference_size_match(width: int, height: int, target_width: int, target_height: int,
+                               multiple=CANVAS_MULTIPLE) -> tuple[int, int]:
+    """(width, height) for an image reference under ModelTC's `match` policy, which its Turbo LoRAs train and sample
+    with: the reference's pixel area brought to the canvas's (never up), its aspect kept, each axis rounded to
+    `multiple` (`resolve_reference_image_size(mode="match")`)."""
+    if width <= 0 or height <= 0:
+        raise ValueError(f"image size must be positive, got {width}x{height}")
+    if target_width <= 0 or target_height <= 0:
+        raise ValueError(f"the canvas must have a positive size, got {target_width}x{target_height}")
+    if width > 4 * height or height > 4 * width:
+        raise ValueError(f"image must be within 1:4 and 4:1, got {width}x{height}")
+    s = min(1.0, math.sqrt((target_width * target_height) / (width * height)))
+    return max(multiple, round(width * s / multiple) * multiple), max(multiple, round(height * s / multiple) * multiple)
+
+
+def normalize_image(image: Image.Image, short_edge=REFERENCE_IMAGE_SHORT_EDGE, multiple=CANVAS_MULTIPLE,
+                    match_canvas: tuple[int, int] | None = None) -> Image.Image:
+    """An image reference at its size: a `short_edge` (diffusers' rule), or with `match_canvas=(width, height)`
+    ModelTC's `match` policy against that canvas."""
     image = image.convert("RGB")
-    size = image_reference_size(*image.size, short_edge=short_edge, multiple=multiple)
+    if match_canvas is None:
+        size = image_reference_size(*image.size, short_edge=short_edge, multiple=multiple)
+    else:
+        size = image_reference_size_match(*image.size, *match_canvas, multiple=multiple)
     return image if image.size == size else image.resize(size, Image.Resampling.LANCZOS)
 
 

@@ -22,6 +22,7 @@ class C:  # just what setup() reads
     dit_cfg = {"patch_size": (1, 2, 2)}
     canvas_short_edge, canvas_max_pixels = 768, 768 * 1344
     reference_image_short_edge = 2048
+    reference_resize = "short-edge"
     audio_sampling_rate = 32000
 
     @property

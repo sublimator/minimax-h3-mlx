@@ -83,6 +83,7 @@ class Components:
     dit_cfg: dict
     audio_sampling_rate: int = 32000
     reference_image_short_edge: int = R.REFERENCE_IMAGE_SHORT_EDGE
+    reference_resize: str = "short-edge"  # or "match": ModelTC's policy (the Turbo LoRAs), the canvas's pixel area
     canvas_short_edge: int = R.CANVAS_SHORT_EDGE
     canvas_max_pixels: int = R.CANVAS_MAX_PIXELS
     video_sample_fps: float = 2.0
@@ -136,13 +137,16 @@ def setup(c: Components, references, height, width, num_frames):
     num_frames = R.align_num_frames(num_frames)
     if not 5.0 <= num_frames / R.FPS <= 15.0:
         raise ValueError(f"duration must be 5-15 s at 24 fps, got {num_frames} frames")
+    if c.reference_resize not in ("short-edge", "match"):
+        raise ValueError(f"reference_resize must be 'short-edge' or 'match', got {c.reference_resize!r}")
     out = []
     for r in references:
         wave = None
         if r.has_audio:
             wave = _normalize_audio(r.audio, r.sample_rate or c.audio_sampling_rate, c.audio_sampling_rate, num_frames / R.FPS)
         if r.kind == "image":
-            out.append(ImageRef(R.normalize_image(r.image, c.reference_image_short_edge, m)))
+            canvas = (width, height) if c.reference_resize == "match" else None
+            out.append(ImageRef(R.normalize_image(r.image, c.reference_image_short_edge, m, match_canvas=canvas)))
         elif r.kind == "video":
             frames = R.normalize_video_frames(r.frames, float(r.fps), num_frames, m, c.canvas_short_edge,
                                               c.canvas_max_pixels)
@@ -228,13 +232,16 @@ def decode(c: Components, video_rows: mx.array, audio_rows: mx.array, ncv: int, 
 
 def ref2va(c: Components, prompt: str, references, num_frames=124, height=None, width=None, num_inference_steps=50,
            seed=0, on_step=None, debug: dict | None = None, check_finite: bool = False, on_denoised=None,
-           free_transformer: bool = False, on_stage=None, schedules: Schedules | None = None):
+           free_transformer: bool = False, on_stage=None, schedules: Schedules | None = None, attention=None,
+           heads=None):
     """Returns (video float32 (F, H, W, 3) in [0, 1], audio float32 (2, samples), sampling rate). `debug`, if given,
     collects the intermediates under diffusers' state names. `check_finite` raises on a NaN/inf at each stage boundary
     and denoise step. `on_denoised(video_rows, audio_rows, meta)` runs before decoding (e.g. to save the latents).
     `free_transformer` empties `c.dit_params` before decoding so the VAEs don't sit on top of the 66 GB transformer.
     `on_stage(name)` is called as each stage starts: references, layout, denoise, decode. `schedules` replaces
-    `Schedules.make(num_inference_steps)` (HyperFlow: `HyperFlowMeta.schedules()`, with `hyperflow.attach`ed params)."""
+    `Schedules.make(num_inference_steps)` (HyperFlow: `HyperFlowMeta.schedules()`, with `hyperflow.attach`ed params).
+    `attention`: the transformer blocks' attention policy (`sparse.H3SparseAttention`; default dense). `heads`: PDD's
+    per-call output heads (`pdd.Heads`, with `pdd.load`ed params and `meta.schedules()`)."""
     dbg = debug if debug is not None else {}
     stage = on_stage or (lambda name: None)
     height, width, num_frames, refs = setup(c, references, height, width, num_frames)
@@ -286,7 +293,7 @@ def ref2va(c: Components, prompt: str, references, num_frames=124, height=None, 
     stage("denoise")  # the first step also reads the transformer's 66 GB from disk (lazy load)
     sched = schedules if schedules is not None else Schedules.make(num_inference_steps)
     v, a = denoise(c.dit_params, c.dit_cfg, layout, text, video_rows, audio_rows, sched, on_step=on_step,
-                   check_finite=check_finite)
+                   check_finite=check_finite, attention=attention, heads=heads)
 
     dbg.update(final_video_rows=v, final_audio_rows=a)
     meta = dict(ncv=layout.num_condition_video_rows, nca=layout.num_condition_audio_rows, lf=lf, lh=lh, lw=lw, na=na)

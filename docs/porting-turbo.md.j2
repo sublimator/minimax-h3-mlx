@@ -1,0 +1,104 @@
+{# Porting guide: LightX2V's MiniMax-H3 Turbo LoRAs (ModelTC) -> h3mlx.turbo.
+   Render from the repo root, after committing the code it quotes:
+     projected-source render docs/porting-turbo.md.j2 docs/porting-turbo.md
+   The original side is a checkout beside this repo:
+     ../ref-h3-turbo   github.com/ModelTC/Minimax-H3-Turbo at 02e26d591f7a04d5d1a074c9566d5dd4f22f6225 #}
+{% set MT = '../ref-h3-turbo' %}
+# Porting the Turbo LoRAs to MLX: LightX2V's 4-step acceleration → `h3mlx.turbo`
+
+ModelTC's LightX2V team released **MiniMax-H3 Turbo**: LoRAs distilled so that H3 runs in 4 or 8 transformer calls
+instead of 49. It is the third few-call acceleration in this port, after HyperFlow (`docs/porting-hyperflow.md`) and
+PAI's PDD (`docs/porting-pdd.md`), and the plainest. HyperFlow adds a second time input and its own grid. PDD adds
+parallel output heads. Turbo is an ordinary PEFT LoRA, sampled with plain Euler on H3's own schedule. So almost
+nothing here is new code: the adapter goes through `h3mlx.lora` (`docs/porting-lora-training.md`) and the schedule
+through `Schedules`. This guide says what the file does not, and checks it against ModelTC's own scripts.
+
+**Sources, pinned.**
+
+| what | where | pin |
+| --- | --- | --- |
+| model specs, the Diffusers inference script and the Ref2VA pipeline | `github.com/ModelTC/Minimax-H3-Turbo` (Apache-2.0) | `02e26d591f7a04d5d1a074c9566d5dd4f22f6225` |
+| the weights (MiniMax H3 Community License) | `minimax_h3_ref2v_turbo_4step_v0.1_bf16.safetensors` (1,383,677,768 bytes) and `minimax_h3_ref2v_turbo_8step_v1.0_768p_bf16.safetensors` (1,383,677,808), Hugging Face `lightx2v/Minimax-h3-Turbo` | revision `ff0edf44`; sha256 `9e642fc8…ae99` and `9bac880b…d2d2` (`turbo.KNOWN`) |
+| LightX2V's own engine and configs (read, not ported) | `github.com/ModelTC/LightX2V`, `configs/minimax_h3/distill/4steps/minimax_h3_ref2av_4step.json` | `e574493231fc019abe70f6e7727902ea45e59474` |
+
+**Run, as the oracle.** ModelTC's scripts are plain Diffusers and PEFT. `scripts/fetch_test_fixtures.py` fetches
+them at the pinned commit, and `tests/test_turbo.py` calls their loader and their sizing function directly.
+
+## 1. What the file is
+
+The Ref2VA 4-step v0.1 file holds 624 tensors: PEFT's `lora_A` / `lora_B` pairs, under PEFT's own state-dict names
+(a `.default.` infix), on the six attention and feed-forward Linears of each of the 50 blocks and of the 2 token
+refiner blocks. All are rank 128, bf16. The header says `alpha: 8`. There are no AdaLN adapters, no output heads and
+no grid.
+
+{{ code('inference_minimax_h3.py', function='load_lora_adapter', root=MT) }}
+
+{{ code('src/h3mlx/turbo.py', function='_header_alpha') }}
+{{ code('src/h3mlx/turbo.py', function='load') }}
+
+ModelTC's loader asks PEFT for an adapter on every module the six target names match. That is every block's and
+every refiner block's, the same set `lora.block_modules` lists. It compares the file's raw keys with the ones PEFT
+injects and refuses anything else, then sets the adapter's weight to 1, so the scale is `alpha / rank = 8 / 128`.
+`turbo.load` makes the same raw-key check first: exactly `<module>.lora_A/B.default.weight` for those modules, so a
+tensor alpha or the original checkpoint's layout (which the generic `lora.read` would accept and convert) is refused.
+
+The alpha comes from ModelTC's `--lora-alpha` (default 8), not from the file. The released files write that value in
+the header, and `lora.read` takes the header's `alpha` as the network alpha. Anything short of a usable alpha there
+(none, a word, empty or null metadata) would leave `lora.read` at alpha = rank (scale 1, sixteen times theirs at rank
+128), so `turbo._header_alpha` decides first: without a usable one, `turbo.load` requires it given (`--turbo-alpha`);
+given beside a header alpha, the two must agree. It also requires one rank (their loader refuses mixed ranks) and, for
+a released file, the released alpha.
+`lora.for_sampling` attaches it unmerged, at scale 1, as for any adapter.
+`test_one_forward_with_modeltcs_loader` runs ModelTC's `load_lora_adapter` on a tiny diffusers transformer and
+compares one forward with ours on the same file (bf16 adapter values, a float32 model: the real run's bf16 backbone is
+not tested against ModelTC here). A released name is refused if it is an FL2VA file (`turbo.partition`: those are the
+keyframe transformer's, with the same shapes).
+
+## 2. The schedule
+
+The model specs say Ref2VA 4-step v0.1 was distilled at 4 calls with shifts 12 / 3: H3's defaults. ModelTC's script
+passes `num_inference_steps = steps + 1` because diffusers' scheduler counts the terminal sigma. Their note on shift
+spells out the grid: `q_i = (N − i) / N`, shifted per modality, then 0.
+
+{{ code('src/h3mlx/turbo.py', function='schedules') }}
+
+That is `Schedules.make(nfe + 1)` (`test_the_schedule_is_h3s_at_nfe_plus_one_points`). LightX2V's config for the same
+file says the same: `infer_steps 4`, `scheduler_type euler`, shifts 12 / 3, `enable_cfg false`. H3 is guidance-
+distilled, so this port runs no unconditional pass anyway.
+
+## 3. The reference sizing
+
+{{ code('minimax_h3_ref2va_pipeline.py', function='resolve_reference_image_size', root=MT) }}
+
+{{ code('src/h3mlx/references.py', function='image_reference_size_match') }}
+
+ModelTC trained the Ref2VA LoRA with the `match` policy. Each image reference keeps its aspect ratio and is scaled to
+the output canvas's pixel area, with the scale capped at 1 before both axes are rounded to 32. So the rounding can
+still enlarge a small image a little: 503×311 on a 1344×768 canvas becomes 512×320. Their README recommends the same at
+inference. Diffusers' rule, which the port's default follows, gives every reference a 2048-pixel short edge instead.
+`--ref-resize match` selects theirs, and is the default with any `--turbo` file (ModelTC trains them all with it);
+`--ref-short-edge` beside `--turbo` is refused unless `--ref-resize short-edge` says so (`test_match_sizing_is_modeltcs`, size for size against their function). It
+applies to image references, in the setup that both the plan and the run call; video references keep their own
+sizing, as in ModelTC's pipeline.
+
+## 4. The run script
+
+`scripts/run_ref2va.py --turbo FILE` reads and checks the adapter's header, alpha and shapes before any weights (the
+plan, including `--plan-only`, does not hash the file; the run does). A released file sets the calls, the shifts and
+the reference sizing from `turbo.KNOWN` and must hash to the released sha256. For any other file `--steps` is
+required and the shifts are 12 / 3 (there is no shift option). All three accelerations exclude each other, checked
+before any file is read. It refuses `--hyperflow` and `--pdd` beside it, and `--decode-from`. With `--sparse` it
+requires `--sparse-dense-steps`, since no count is validated for 4 calls.
+
+## 5. What is not established
+
+- **On the real weights: the 4-step v0.1 only.** On an M3 Ultra it runs at 1024×576, 124 frames, in about 537 s
+  (4 calls at ~112 s, references at 1024×576 by `match`), against ~16.5 min for the 8-call PDD and HyperFlow. On one
+  fast-orbiting shot at three seeds, both blind comparisons put PDD first. Turbo showed grain, off-centre
+  framing, low hum and crackle. HyperFlow's orbit failed at one seed. The 8-step v1.0 768p file has not been run.
+- **Two Ref2VA files are known.** The 4-step v0.1 (model specs) and the 8-step v1.0 768p: LightX2V's roll example
+  (`configs/minimax_h3_roll/minimax_h3_ref2av_bf16_8step.json`, `scripts/minimax_h3_roll/README.md`, at `e574493`)
+  runs it at 8 calls, shifts 12 / 3, alpha 8, strength 1 and `match`. The 4-step v1.0 768p and 8-step v1.1 768p are
+  not: their headers carry alpha 8, but nothing published gives their shifts, and their 768p FL2VA sibling needed a
+  video shift of 6 (and an alpha of 128). They load with `--steps`, at the caller's risk.
+- **The FL2VA files** are for the keyframe transformer; only ref2va is wired here.

@@ -1,5 +1,5 @@
 {# Porting guide: HyperFlow (Video Rebirth's 8-step LoRA for MiniMax H3) -> h3mlx.
-   Render from the repo root:  projected-source render --no-header docs/porting-hyperflow.md.j2 docs/porting-hyperflow.md
+   Render from the repo root, after committing the code it quotes:  projected-source render docs/porting-hyperflow.md.j2 docs/porting-hyperflow.md
    The original sides are checkouts beside this repo, so their extracts carry GitHub permalinks:
      ../ref-hyperflow  github.com/Video-Rebirth/hyperflow at 1dd2f342 (main, 2026-09-19), read and not run
      ../diffusers      huggingface/diffusers at tag v0.42.1 (2a14339), as in docs/porting.md
@@ -10,11 +10,6 @@
 {% set SCH = 'src/diffusers/schedulers/scheduling_minimax_h3.py' %}
 {% set PEFT = '../peft' %}
 # Porting HyperFlow to MLX: Video Rebirth's loader → `h3mlx`
-
-<sub>Revision 3: after a review, memory and speed in §7 were measured and qualified, the seed probe committed, the
-provenance files saved, and read_header and the run script's file check linked. Revision 2: a review found that the plan
-step skipped the key and shape checks, LoRAs on unwired linears were accepted, and an explicit empty grid fell back to
-the default. All fixed; §1, §3, §7 and §8 updated.</sub>
 
 HyperFlow is Video Rebirth's LoRA for MiniMax H3. It brings the base model's 49 transformer calls per clip down to
 **8**. Video Rebirth describe it as data-free flow self-distillation: the base model was the teacher. This guide maps
@@ -35,16 +30,16 @@ The manifest and both revisions' `transformer_ref` file listings are release fix
 `test_provenance_files_back_the_constants` ties the run script's sha256 and the base revision to them.
 
 **Read, not run.** Their package was read, not executed here. The torch oracle in
-the tests is therefore diffusers 0.42.1 and PEFT 0.21.2 doing the injection their `_load_into` does, plus two short
-torch transcriptions of their code: `TwoTimeEmbedder.forward` and `build_row_time_pairs` (§8). A reviewer should
-compare those transcriptions against the originals extracted below.
+the tests is therefore diffusers (main at `d3d8af89`, whose H3 code is the 0.42.1 the extracts quote, plus additions
+the default path doesn't use; main guide header) and PEFT 0.21.2 doing the injection their `_load_into` does, plus two short
+torch transcriptions of their code: `TwoTimeEmbedder.forward` and `build_row_time_pairs` (§8). The corresponding upstream functions are shown below.
 
 **What HyperFlow changes, and nothing else** (their README, "How it works", checked against the code):
 
 | piece | official MiniMax H3 | with HyperFlow |
 | --- | --- | --- |
 | block and refiner linears (`to_q`, `to_k`, `to_v`, `to_out.0`, `ff.net.0.proj`, `ff.net.2`) | base weight | base + LoRA (rank 256, alpha 256) |
-| time embedding | `time_embedder(time_proj(t))` | blend of `time_embedder` at `t` and a LoRA'd copy at the step's endpoint `r`, gate 0.25 |
+| time embedding | `time_embedder(time_proj(t))` | blend of a LoRA'd `time_embedder` at `t` and a separately LoRA'd copy at the step's endpoint `r` (rank 256, alpha 256), gate 0.25 |
 | sigma grid | `linspace(1, 0, 50)`, shifted: 49 calls | a fixed 9-point raw grid from the file, shifted the same way: 8 calls |
 | per-row timesteps | distinct `t` | distinct `(t, r)` pairs; conditioning rows keep `r = t` |
 | `adaln_proj`, packing, text encoder, VAEs, Euler update, noise | — | unchanged |
@@ -153,8 +148,8 @@ alpha/rank isn't exactly 1, and multiplying by 1.0 is exact. (`plinear` multipli
 {{ code('src/h3mlx/hyperflow.py', function='read_header') }}
 {{ code('src/h3mlx/hyperflow.py', function='load') }}
 
-The attention, feed-forward and timestep ops now call `plinear` by name instead of `linear`. Without LoRA keys the
-result is the same `linear` call as before, so the base model's tests still pin the base path (213 tests pass).
+Every `Linear` of the transformer now calls `plinear` by name instead of `linear` (§1). Without LoRA keys the result
+is the same `linear` call as before, so the base model's tests still pin the base path.
 
 **Not ported.** These are left out:
 
@@ -190,7 +185,8 @@ timestep count (MLX would otherwise broadcast a length-1 array silently).
 {{ code('src/h3mlx/ops.py', function='two_time_embedding') }}
 
 `dit_forward` takes `endpoint` aligned with its distinct `timestep` values. The AdaLN rows are unchanged
-(`timestep_indices * 3 + modality_tag`); each distinct timestep is now a distinct `(t, r)` pair.
+(`timestep_indices * 3 + modality_tag`); each distinct timestep is now a distinct `(t, r)` pair. (The extract's
+`attend_for` is sparse attention's hook, unrelated to HyperFlow and dense unless passed.)
 
 {{ code('src/h3mlx/ops.py', marker='adaln-rows-and-blocks') }}
 
@@ -273,7 +269,9 @@ loop denoiser hands each step's endpoints to the wrapper for that one forward.
 {{ code('src/hyperflow_h3/blocks.py', function='HyperFlowLoopDenoiser.__call__', root=HF) }}
 
 Ours builds the pairs per step inside `denoise` when `schedules.two_time` is set, and passes `endpoint` to
-`dit_forward`. Everything else in the loop, the Euler update included, is the official one from the main guide.
+`dit_forward`. Everything else in the loop, the Euler update included, is the official one from the main guide. (The
+loop's `attention=` hook is sparse attention's and `heads=` is PDD's, both independent of HyperFlow:
+`docs/porting-sol-attn.md` §8 and `docs/porting-pdd.md` §5. HyperFlow's own Sol-Attn recipe is mapped in the former.)
 
 {{ code('src/h3mlx/denoise.py', function='denoise') }}
 
@@ -288,7 +286,8 @@ Results: video and audio agree within 5e-4, the conditioning rows are untouched,
 ## 7. The run script
 
 `--hyperflow <file>` selects the file's grid and refuses `--steps`; their pipeline also raises on a different step
-count. The file is checked three times:
+count. It also refuses `--pdd` and `--turbo` beside it, and with `--sparse` it keeps the first 2 of its 8 calls dense
+unless `--sparse-dense-steps` says otherwise. The file is checked three times:
 
 - **Header metadata:** parsed right after the arguments, before anything loads.
 - **The whole header (`check_file`):** keys, wiring, shapes against `transformer_ref`'s config, rank, scaling, subfolder
@@ -305,7 +304,7 @@ from the schedule actually used. The TFLOP/s in each step event adds the LoRA's 
 {{ code('scripts/run_ref2va.py', function='plan') }}
 {{ code('scripts/run_ref2va.py', marker='hyperflow-file') }}
 
-`ref2va` frees the weight dict before decoding (`free_transformer`, main guide §8). The dict holds the LoRAs and the
+The run script passes `free_transformer=True` to `ref2va`, which then clears the weight dict before decoding. The dict holds the LoRAs and the
 endpoint aliases too, so nothing of HyperFlow outlives the denoise. A `--decode-from` re-decode with `--hyperflow`
 still runs the plan's header check, but doesn't hash or load the adapter.
 
@@ -324,19 +323,23 @@ still runs the plan's header check, but doesn't hash or load the adapter.
 
   Scaling the whole call's 2.34% by that ratio gives about 3%. So 8 calls ≈ 8 × 368 × 1.03 ≈ 50–51 min of denoise,
   against about 5 h for 49 calls, assuming the M3 Ultra keeps run-002's throughput otherwise.
-- **Cold calls.** A reviewer's single cold call of the same op took 4.17 s against 2.31 s, under a 20 GB
+- **Cold calls.** One cold call of the same op took 4.17 s against 2.31 s, under a 20 GB
   limit with no allocator cache. Expect the first call to be slower.
-- **Unchanged stages.** Text, references and decode are unchanged: 33 s, 17 s, and a decode not yet measured at 768p.
+- **Unchanged stages.** Text, references and decode are unchanged: 33 s, 17 s, and a decode not yet measured at 768p
+  when this was written (measured since: below).
 - **Memory.** It adds 2.8 GB of adapter weights plus transient LoRA outputs. The largest transient is the
   `ff.net.0.proj` delta, rows × 28,672 in bf16, about 3.0 GB at 52,487 rows. The same probe measured that op's peak
   over its inputs going from 3.01 to 6.05 GB. Blocks are evaluated one at a time, so these transients don't pile up
-  across blocks. HyperFlow's whole-run peak is unmeasured.
+  across blocks. HyperFlow's whole-run peak was unmeasured when this was written (measured since: below).
 - **Merging.** Merging the LoRA into the weights at load (`W + B·A`) would remove both the extra time and the
-  transients. It is not done: it rounds differently from PEFT's unmerged path, and it would need its own error budget,
-  like the modulation cache's.
+  transients. It is not done: it rounds differently from PEFT's unmerged path, and it would need its own error
+  budget.
 
 **Measured since.** HyperFlow has run on the M3 Ultra since this was written: the 1344×768 run with a 2048 px reference
-took 54 min in all, against the ≈ 50–51 min of denoise projected above. The README's table has the other sizes.
+took 54 min in all, against the ≈ 50–51 min of denoise projected above. A later native HyperFlow run (1344×768, 158
+frames, 768 px reference, the dense baseline of `docs/porting-sol-attn.md` §10) measured the decode at 177.5 s and the
+whole run's peak at 71.3 GB of process memory (86.3 GB peak MLX allocation, in the denoise). The README's table has
+the other sizes.
 
 ## 8. The tests and the oracle
 
@@ -384,8 +387,11 @@ Eight tiny seeds show a wider spread than the base model's; they say nothing abo
   decoded clip against their diffusers pipeline.
 - **Shifts.** The run script uses the release's shifts (12 and 3). It does not read a modified scheduler config; a
   caller who changes those passes them to `HyperFlowMeta.schedules`.
-- **Not ported:** Sol-Attn (CUDA only), Ulysses context parallel, merged LoRA, a two-time modulation cache, and the
+- **Ported since:** Sol-Attn, as MLX ops and a Metal kernel (`docs/porting-sol-attn.md`; HyperFlow's recipe is
+  `--sparse --sparse-sink none` with `--hyperflow`, which keeps the first 2 calls dense by default).
+- **Not ported:** Ulysses context parallel, merged LoRA, a two-time modulation cache, and the
   disable/enable toggle.
 - **Licence:** the weights carry the same MiniMax H3 Community License as the base model, with the same territory
   exclusions (EU, UK, KR, US). Check its terms before use.
-- **Our own claim, not theirs:** the README's speed table is H200; the M3 Ultra figure in §7 is a projection.
+- **Our own claim, not theirs:** HyperFlow's README reports H200 timings; the M3 Ultra projection and the measured
+  runs in §7 (and in this repo's README) are ours.

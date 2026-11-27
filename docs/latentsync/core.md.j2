@@ -1,0 +1,110 @@
+{% set LS = '../ref-latentsync' %}
+## The UNet boundary
+
+The UNet sees 13 input channels per latent pixel: 4 noisy latents, 1 mouth mask, 4 latents of the masked face and 4
+of the reference face. Each video frame gets 50 audio tokens of width 384: ten Whisper steps around the frame, times
+five stacked encoder states. The pipeline sections below show where each of those comes from.
+
+The upstream pipeline concatenates noisy latents, a latent-size mask, masked-image latents, and reference-image
+latents along C. At the MLX boundary the shape is still `(B,C,F,H,W)`, with 13 input and 4 output channels.
+Audio is `(B*F,S,D)` in batch-major order. A `(B,F,S,D)` layout is accepted and flattened identically. For
+classifier-free guidance, the caller stacks null before conditioned, then combines the two predictions outside
+the UNet. The released audio width is 384 and the released chunk length is 16, with shorter final chunks.
+
+{{ code('latentsync/models/unet.py', function='UNet3DConditionModel.forward', root=LS) }}
+{{ code('src/h3mlx/latentsync/unet.py', function='unet_forward') }}
+
+The API takes flat upstream state names and the `model` mapping from the YAML. Use the converted weights' dtype for
+the sample and audio. The result is the noise array. Internally, the port transposes to `(B,F,H,W,C)`. The down path
+saves each skip after the corresponding attention and motion blocks and saves the downsample output too. The up path
+pops in reverse order and uses the next skip's
+spatial extent for nearest-neighbor resize. That is the pinned model's forced-size branch on odd lattices.
+
+## Spatial and temporal blocks
+
+{{ code('latentsync/models/resnet.py', function='InflatedConv3d.forward', root=LS) }}
+{{ code('latentsync/models/resnet.py', function='InflatedGroupNorm.forward', root=LS) }}
+{{ code('src/h3mlx/latentsync/layers.py', function='conv') }}
+{{ code('src/h3mlx/latentsync/layers.py', function='group_norm') }}
+{{ code('latentsync/models/resnet.py', function='ResnetBlock3D.forward', root=LS) }}
+{{ code('src/h3mlx/latentsync/layers.py', function='resnet') }}
+
+Convolutions flatten frame and batch, then run MLX's 2-D convolution. The converted convolution weights are OHWI.
+The released ResNet group norms include frames in their statistics. The optional inflated variant, and the norms
+inside the spatial and temporal transformers, normalize frames separately. The normalized affine operation uses
+float32 arithmetic before casting back. Convolution and its bias addition are separate MLX operations.
+
+{{ code('latentsync/models/attention.py', function='BasicTransformerBlock.forward', root=LS) }}
+{{ code('src/h3mlx/latentsync/layers.py', function='spatial_transformer') }}
+{{ code('latentsync/models/motion_module.py', function='TemporalTransformer3DModel.forward', root=LS) }}
+{{ code('src/h3mlx/latentsync/layers.py', function='temporal_transformer') }}
+
+Spatial self-attention is over `H*W` tokens for each frame. Its cross-attention uses that frame's audio sequence.
+Motion attention uses `F` tokens at each spatial location. The port keeps the location-major layout across the temporal
+blocks because the LayerNorm and GEGLU operate independently on each token. The positional encoding is loaded from the
+checkpoint buffer. The release config enables the Vanilla motion module in the down and up paths and leaves it off in
+the middle. Its positional buffer supports up to 24 frames. Tests include both that placement and a reduced model with
+it enabled in the middle.
+
+## Initial noise and DDIM
+
+{{ code('latentsync/pipelines/lipsync_pipeline.py', function='LipsyncPipeline.prepare_latents', root=LS) }}
+{{ code('src/h3mlx/latentsync/sampler.py', function='initial_latents') }}
+{{ code('src/h3mlx/latentsync/sampler.py', function='classifier_free_guidance') }}
+{{ code('src/h3mlx/latentsync/sampler.py', struct='DDIM') }}
+
+Inference draws one latent frame for the whole clip, repeats it, then slices the chunks. The shared-plus-independent
+noise mixture is used in upstream training, outside this inference path. The caller can retain the Torch CPU generator
+for VAE posterior draws. Exact CPU noise matching uses a CPU Torch oracle; a CUDA generator has its own random sequence.
+
+DDIM takes the leading, offset-one grid. For 20 steps it starts at 951 and finishes at 1. `alphas_cumprod[0]` is the
+final previous alpha, with epsilon prediction, no clipping and `eta=0`. On half types Torch rounds its scalar
+tensor coefficients to the latent dtype for products and uses the float32 divisor. The port mirrors those points.
+Guidance uses the released scale of 1.5 by default and keeps the subtraction, product, and sum in that order.
+
+## Conversion and comparison
+
+{{ code('src/h3mlx/latentsync/weights.py', function='convert_state') }}
+{{ code('src/h3mlx/latentsync/weights.py', function='normalize_model_config') }}
+{{ code('scripts/convert_latentsync.py', function='reference_unet') }}
+
+The converter constructs the pinned model on Torch's meta device, validates exact key coverage and the original
+shapes and floating dtypes, and saves the model mapping and checkpoint SHA-256 as safetensors metadata. It uses
+PyTorch's restricted tensor loader. `load_converted(path)` opens the MLX arrays lazily and returns `(params, config)`.
+The released schema has 1,246 tensors including buffers, checked against the pinned configuration before conversion.
+The stage-2 YAML writes `norm_eps: 1e-5`. PyYAML can read that exponent as text. The converter normalizes it before
+building the Torch oracle, and the reader applies the same normalization to files with earlier metadata.
+
+The tests import the pinned LatentSync model files as the oracle, with the project's diffusers test dependency; only an
+unused rank-zero logger import is stubbed out. `test_latentsync_unet.py` checks both normalization reductions, full
+forwards on even and odd lattices, both audio layouts and a four-stage FP16 forward. `test_latentsync_sampler.py`
+compares diffusers' DDIM outputs, guidance and CPU initial noise. The converter and the checker below were also run as a
+pair on a tiny checkpoint: the round trip measured `2.02e-6` relative L2 in float32 on a two-frame latent input.
+
+```sh
+uv run python scripts/convert_latentsync.py "$LATENTSYNC_CHECKPOINT" "$LATENTSYNC_MLX_WEIGHTS" --reference "$LATENTSYNC_REFERENCE"
+uv run python scripts/check_latentsync_unet.py "$LATENTSYNC_CHECKPOINT" "$LATENTSYNC_MLX_WEIGHTS" --reference "$LATENTSYNC_REFERENCE"
+uv run python scripts/bench_latentsync_unet.py "$LATENTSYNC_MLX_WEIGHTS"
+```
+
+`LATENTSYNC_REFERENCE` is the pinned source checkout or the source fixture directory. The comparison starts with
+float32 weights and a 2×16×16 latent grid. It reports numerical error and both runtimes and exits nonzero if the
+relative L2 exceeds `0.002`.
+
+On an M3 Ultra, the released checkpoint converted to float32 with all 1,246 tensors. At timestep 951, output shape
+`(1,4,2,16,16)` with 10 synthetic audio tokens per frame, the Torch vs MLX comparison measured `6.03e-7` relative L2
+and `3.10e-6` max absolute difference.
+This one-call check took 0.568 s in Torch and 0.716 s in MLX including lazy loading. These reduced-grid timings
+are for the parity check. `scripts/bench_latentsync_unet.py` measures the 64×64 latent grid, 16 frames, two CFG
+batch items and 50 audio tokens per frame, with separate cold and warm timings.
+
+The full-size benchmark on an M3 Ultra ran one cold and one warm call per dtype.
+
+| Converted weights | Cold time | Warm time | Peak MLX allocation, cold / warm |
+| --- | ---: | ---: | ---: |
+| FP32 | 4.274 s | 3.280 s | 24.75 / 25.13 GB |
+| BF16 | 3.579 s | 2.824 s | 12.52 / 12.56 GB |
+
+BF16 reduced the measured warm time by 14% and used about half the peak allocation. At 20 steps, the FP32 warm
+timing projects to about 66 s of UNet work per full 16-frame chunk. This estimate excludes VAE, audio, face alignment
+and video I/O. The BF16 measurement is a timing result. Lip-sync quality in BF16 still needs a paired clip check.

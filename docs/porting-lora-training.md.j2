@@ -1,5 +1,5 @@
 {# Porting guide: the first pieces of LoRA training (PEFT + diffusers -> h3mlx).
-   Render from the repo root:  projected-source render --no-header docs/porting-lora-training.md.j2 docs/porting-lora-training.md
+   Render from the repo root, after committing the code it quotes:  projected-source render docs/porting-lora-training.md.j2 docs/porting-lora-training.md
    The original sides are checkouts beside this repo, so their extracts carry GitHub permalinks:
      ../peft            huggingface/peft at tag v0.21.2 (eaa35c7), sparse: src/peft/tuners/lora/ only
      ../diffusers-main  huggingface/diffusers at main commit d3d8af89, sparse: src/, tests/, docs/ (no examples/)
@@ -1051,7 +1051,8 @@ same bf16 numbers. Relative error of the gradient for q and for v (the gradient 
 - **What the port does.** `attention_for_training` runs the same call on q, k and v widened to float32 and casts the
   result back. `attn_block`, `dit_block`, `token_refiner` and `dit_inputs` take the attention as an argument,
   `attend`, as they take the gather; the training forward passes this one, for the blocks and for the token
-  refiner, and `ops.dit_forward` leaves it at `attention`.
+  refiner, and `ops.dit_forward` leaves it at `attention` (for the blocks unless `attend_for` is passed, which only
+  sparse attention does at inference; the training forward never passes it).
 
 What else is established, and what is not:
 

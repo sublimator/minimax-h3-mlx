@@ -19,15 +19,26 @@ What it writes, all from Hugging Face at pinned revisions:
   p_h3_image_training_adapter_v1.header.json
                                           the safetensors header (keys, shapes, dtypes; no tensor data) of the public
                                           P-H3-Image training adapter, ostris/minimax_h3_training_adapter @ e4e119c
+  MiniMax-H3-docs/                        MiniMaxAI/MiniMax-H3 @ 1225329: the two prompt-writing guides and the three
+                                          reproducible 768p requests (their prompts are complete Context-IR texts),
+                                          for the h3mlx.context_ir checker's tests
+  pai/minimax_h3_pdd.py                   alibaba-pai/MiniMax-H3-Acc-LoRAs @ 335001f: the PDD inference module PAI ships
+                                          beside its 8-step LoRAs, the oracle of tests/test_pdd.py
+  modeltc/                                github.com/ModelTC/Minimax-H3-Turbo @ 02e26d5: the Turbo LoRAs' inference
+                                          script (its LoRA loader), its resolution helper and its Ref2VA pipeline
+                                          (the `match` reference sizing), the oracles of tests/test_turbo.py
+  latentsync/                             github.com/bytedance/LatentSync @ a229c39: the UNet source, the
+                                          inference configs, the license, and the Whisper package (no model weights)
 
-These files belong to MiniMax, Video Rebirth, Pruna and the adapter's publisher and come under their licences (the
-training adapter's repository states none); they are not part of this repository. Without them the tests that need
-them are skipped.
+These files belong to MiniMax, Video Rebirth, Pruna, ByteDance and the adapter's publisher and come under their
+licences (the training adapter's repository states none); they are not part of this repository. Without them the
+tests that need them are skipped.
 """
 
 import argparse
 import json
 import shutil
+import urllib.request
 from pathlib import Path
 
 from huggingface_hub import HfApi, hf_hub_download, snapshot_download
@@ -43,6 +54,35 @@ P_H3_IMAGE_REV = "7f98acef503cf2bcfba821a78cb1cf1a9928b2df"
 TRAINING_ADAPTER = "ostris/minimax_h3_training_adapter"
 TRAINING_ADAPTER_REV = "e4e119caa391053286145e48ebbaf0e0c00293d3"
 TRAINING_ADAPTER_FILE = "p_h3_image_training_adapter_v1.safetensors"
+PAI = "alibaba-pai/MiniMax-H3-Acc-LoRAs"
+PAI_REV = "335001fb9e5455d68a0caa18ec2e319072150328"
+MODELTC_REV = "02e26d591f7a04d5d1a074c9566d5dd4f22f6225"  # github.com/ModelTC/Minimax-H3-Turbo
+MODELTC_FILES = ("inference_minimax_h3.py", "resolution_util.py", "minimax_h3_ref2va_pipeline.py")
+LATENTSYNC_REV = "a229c3948406bc2cf6eaf4873e662e70c6a04746"  # github.com/bytedance/LatentSync
+LATENTSYNC_FILES = (
+    "LICENSE", "configs/unet/stage2_512.yaml", "configs/scheduler_config.json",
+    *(f"latentsync/models/{name}.py" for name in
+      ("attention", "motion_module", "resnet", "unet", "unet_blocks", "utils")),
+    *(f"latentsync/utils/{name}.py" for name in ("affine_transform", "face_detector", "image_processor")),
+    "latentsync/utils/mask.png",
+    "latentsync/whisper/whisper/assets/mel_filters.npz",
+    "latentsync/whisper/audio2feature.py",
+    "latentsync/whisper/whisper/__init__.py",
+    "latentsync/whisper/whisper/__main__.py",
+    "latentsync/whisper/whisper/audio.py",
+    "latentsync/whisper/whisper/decoding.py",
+    "latentsync/whisper/whisper/model.py",
+    "latentsync/whisper/whisper/tokenizer.py",
+    "latentsync/whisper/whisper/transcribe.py",
+    "latentsync/whisper/whisper/utils.py",
+    "latentsync/whisper/whisper/normalizers/__init__.py",
+    "latentsync/whisper/whisper/normalizers/basic.py",
+    "latentsync/whisper/whisper/normalizers/english.py",
+)
+H3_DOCS_REV = "12253298adb81e36757eabebb81d2ba1c0cc70cc"  # the prompt guides as h3mlx.context_ir read them
+H3_DOCS = ["docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md", "docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md",
+           "scripts/readme/reproducible-768p-t2va-request.sh", "scripts/readme/reproducible-768p-fl2va-request.sh",
+           "scripts/readme/reproducible-768p-ref2va-request.sh"]
 
 
 def tree(api: HfApi, revision: str) -> dict:
@@ -67,6 +107,18 @@ def safetensors_header(api: HfApi, repo: str, filename: str, revision: str) -> d
 def training_adapter_header(api: HfApi, out: Path) -> None:
     header = safetensors_header(api, TRAINING_ADAPTER, TRAINING_ADAPTER_FILE, TRAINING_ADAPTER_REV)
     (out / "p_h3_image_training_adapter_v1.header.json").write_text(json.dumps(header, indent=1))
+
+
+def fetch_latentsync(out: Path) -> None:
+    for name in LATENTSYNC_FILES:
+        url = f"https://raw.githubusercontent.com/bytedance/LatentSync/{LATENTSYNC_REV}/{name}"
+        # Whisper stays beside the fixture root (the audio tests). The UNet tree keeps its package path.
+        rel = name.removeprefix("latentsync/") if name.startswith("latentsync/whisper/") else name
+        dest = out / "latentsync" / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with urllib.request.urlopen(url) as r:  # noqa: S310 (a pinned https URL)
+            dest.write_bytes(r.read())
+    (out / "latentsync" / "PIN").write_text(LATENTSYNC_REV + "\n")
 
 
 def main() -> None:
@@ -108,6 +160,16 @@ def main() -> None:
     shutil.rmtree(out / "P-H3-Image" / ".cache", ignore_errors=True)
 
     training_adapter_header(api, out)
+    snapshot_download(H3, revision=H3_DOCS_REV, local_dir=out / "MiniMax-H3-docs", allow_patterns=H3_DOCS)
+    shutil.rmtree(out / "MiniMax-H3-docs" / ".cache", ignore_errors=True)
+    (out / "pai").mkdir(exist_ok=True)
+    shutil.copyfile(hf_hub_download(PAI, "minimax_h3_pdd.py", revision=PAI_REV), out / "pai" / "minimax_h3_pdd.py")
+    (out / "modeltc").mkdir(exist_ok=True)
+    for name in MODELTC_FILES:
+        url = f"https://raw.githubusercontent.com/ModelTC/Minimax-H3-Turbo/{MODELTC_REV}/{name}"
+        with urllib.request.urlopen(url) as r:  # noqa: S310 (a pinned https URL)
+            (out / "modeltc" / name).write_bytes(r.read())
+    fetch_latentsync(out)
     print(f"wrote {out}")
 
 

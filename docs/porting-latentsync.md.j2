@@ -1,0 +1,42 @@
+{# Render after committing the code it quotes:
+   projected-source render docs/porting-latentsync.md.j2 docs/porting-latentsync.md #}
+# Porting LatentSync 1.6 to MLX
+
+LatentSync takes a video and a replacement audio track. It aligns a face crop, encodes the picture with the SD VAE,
+and uses per-frame Whisper features to condition a video UNet. DDIM denoises a new mouth region, which is restored
+to the original frame. The released path works on 512×512 crops, uses 16-frame chunks at 25 fps, and samples with
+20 DDIM steps and guidance 1.5.
+
+| Source | Revision |
+| --- | --- |
+| [ByteDance LatentSync](https://github.com/bytedance/LatentSync/tree/a229c3948406bc2cf6eaf4873e662e70c6a04746), Apache-2.0 | `a229c3948406bc2cf6eaf4873e662e70c6a04746` |
+| [LatentSync 1.6 release weights](https://huggingface.co/ByteDance/LatentSync-1.6/tree/c42c7e6c8e9c213626389fa7d9a3c444b8536353) | `c42c7e6c8e9c213626389fa7d9a3c444b8536353` |
+| [SD VAE](https://huggingface.co/stabilityai/sd-vae-ft-mse/tree/31f26fde) | `31f26fde` |
+| Upstream inference configurations | `configs/unet/stage2_512.yaml`, `configs/scheduler_config.json` at `a229c39` |
+
+{{ include('latentsync/core.md.j2') }}
+
+{{ include('latentsync/pipeline.md.j2') }}
+
+## Measured on the released weights
+
+On an M3 Ultra, one 4-second clip at 1024×576 sung to its own vocal: 102 frames once matched to the audio's length,
+float32, 20 steps, guidance 1.5, seed 1247.
+
+- **The port** took 8 minutes 11 seconds, with an MLX peak of 25.5 GB and a process RSS of 7.3 GB.
+- **ByteDance's pipeline** ran on the same clip and seed through `scripts/latentsync_upstream.py`, on CPU in float32,
+  in 1 hour 59 minutes. Two runs of it a day apart wrote byte-identical files.
+- **`scripts/latentsync_compare.py`** scores the port against it at a mean PSNR of 37.5 dB over the mouth (35.1 to 39.3
+  dB per frame) and 41.7 dB outside it, on this clip. Outside the mouth both outputs are the source frame plus each
+  pipeline's resampled, blended face crop, re-encoded; no encode-only control was run, so how much of the difference
+  outside the mouth comes from the encoding is not measured. In mouth crops of the three lowest-scoring frames (24, 46
+  and 56) the two outputs show the same mouth shapes and teeth. The difference is fine texture at the lip and beard
+  edges: a mean absolute difference of 2.7 to 2.9 levels out of 255 over the crop.
+
+## What is not established
+
+- How close the port is to ByteDance's pipeline on CUDA in float16, its default there. The reference here is CPU
+  float32, whose random draws and arithmetic differ.
+- Lip-sync quality in bfloat16 or float16. Those modes run end to end on tiny models; they haven't been compared on
+  the released weights.
+- Any measure of lip-sync quality itself, such as a SyncNet score, beyond matching the original.

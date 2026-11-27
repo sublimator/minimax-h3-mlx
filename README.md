@@ -1,15 +1,18 @@
 # h3mlx
 
-Two models in [MLX](https://github.com/ml-explore/mlx), for Apple silicon:
+Three models in [MLX](https://github.com/ml-explore/mlx), for Apple silicon:
 
 - **MiniMax H3:** text and reference images to video with sound.
 - **[P-H3-Image](#p-h3-image):** Pruna AI's image model built on H3's transformer, for text-to-image and editing with up
   to 8 pictures.
+- **[LatentSync 1.6](#latentsync-lip-sync):** ByteDance's lip-sync model, which repaints the mouth in a video to follow
+  an audio track.
 
-Both were built op by op and tested against their implementations in
+H3 and P-H3-Image were built op by op and tested against their implementations in
 [diffusers](https://github.com/huggingface/diffusers) (`transformer_minimax_h3.py`, `scheduling_minimax_h3.py`,
-`modular_pipelines/minimax_h3/`, `modular_pipelines/p_h3_image/` and the autoencoders) on small random tensors. The
-LoRA code is tested the same way against [PEFT](https://github.com/huggingface/peft) and diffusers.
+`modular_pipelines/minimax_h3/`, `modular_pipelines/p_h3_image/` and the autoencoders) on small random tensors. The LoRA
+code is tested the same way against [PEFT](https://github.com/huggingface/peft) and diffusers, and LatentSync against
+ByteDance's own modules.
 
 ## What's here
 
@@ -20,6 +23,19 @@ LoRA code is tested the same way against [PEFT](https://github.com/huggingface/p
   tiling) and the audio VAE.
 - **HyperFlow:** Video Rebirth's [8-step LoRA](https://github.com/Video-Rebirth/hyperflow) (`--hyperflow`), 8
   transformer calls instead of 49.
+- **PDD:** Alibaba PAI's [8-step Acc LoRA](https://huggingface.co/alibaba-pai/MiniMax-H3-Acc-LoRAs) (`--pdd`), Parallel
+  Decoding Distillation: a LoRA plus parallel output heads fused per call, on H3's standard grid. Tested against PAI's
+  own module on tiny models; runs on the real weights (a 576p orbit, 8 calls at ~110 s each on an M3 Ultra).
+- **Turbo:** LightX2V's [4-step and 8-step LoRAs](https://huggingface.co/lightx2v/Minimax-h3-Turbo) for ref2va
+  (`--turbo`), plain LoRAs on H3's own grid, with the reference sizing they were trained with (`--ref-resize match`). Tested against
+  ModelTC's own loader on tiny models; the 4-step runs on the real weights (4 calls, ~9 min at 576p on an M3
+  Ultra); the 8-step has not been run.
+- **Sparse attention:** NVIDIA's Sol-Attn (`--sparse`) as one fused Metal kernel on MLX's own attention tiles, with
+  NVIDIA's H3 policy: a native 1344x768 take 50.3 -> 36.7 min on an M3 Ultra; on a still portrait the picture was
+  judged the same, a fast orbit drifted further from dense (see `docs/porting-sol-attn.md`).
+- **The prompt format:** `scripts/h3_prompt.py` lays out H3's prompt dialect (MiniMax's "Context-IR") for a task and
+  its references, with the rules that matter, and checks a filled-in prompt against it. No model inside: whoever knows
+  the film writes the content.
 - **P-H3-Image:** both workflows end to end, its text connector, the single-frame image decoder, and its prompt
   upsampler (Qwen3.5-9B, via mlx-vlm). It reuses H3's transformer, packing and denoise loop unchanged.
 - **LoRA adapters, and the first pieces of training:** `h3mlx.lora` reads and writes adapters in diffusers' format
@@ -35,8 +51,12 @@ LoRA code is tested the same way against [PEFT](https://github.com/huggingface/p
   attached at a scale that has no default (§12 of `docs/porting-lora-training.md`).
 - **Porting guides:** [`docs/porting.md`](docs/porting.md) (diffusers -> h3mlx),
   [`docs/porting-hyperflow.md`](docs/porting-hyperflow.md),
-  [`docs/porting-p-h3-image.md`](docs/porting-p-h3-image.md) and
-  [`docs/porting-lora-training.md`](docs/porting-lora-training.md), side by side, with permalinks to the originals.
+  [`docs/porting-p-h3-image.md`](docs/porting-p-h3-image.md),
+  [`docs/porting-lora-training.md`](docs/porting-lora-training.md),
+  [`docs/porting-sol-attn.md`](docs/porting-sol-attn.md) (sparse attention),
+  [`docs/porting-pdd.md`](docs/porting-pdd.md) (PAI's PDD), [`docs/porting-turbo.md`](docs/porting-turbo.md)
+  (LightX2V's Turbo) and [`docs/porting-latentsync.md`](docs/porting-latentsync.md) (ByteDance's LatentSync), side by
+  side, with permalinks to the originals.
   Each is rendered from its `.md.j2` template with [projected-source](https://github.com/sublimator/projected-source);
   the template's header says which upstream checkouts it reads.
 
@@ -45,15 +65,21 @@ LoRA code is tested the same way against [PEFT](https://github.com/huggingface/p
     uv sync
     uv run pytest
 
-No weights are needed. A plain clone runs 889 tests and skips 91. Those 91 need the releases' tokenizers, processors,
-configs and weight indexes, plus HyperFlow's manifest and adapter header and a public training adapter's header. These
-files aren't shipped here because they belong to MiniMax, Video Rebirth, Pruna and the adapter's publisher. Fetch them
-from Hugging Face at pinned revisions (about 50 MB, no weights) and all 980 run:
+The test suite runs without model weights. Some tests use the releases' tokenizers,
+processors, configs and weight indexes, HyperFlow's manifest and adapter header, a public training adapter's header,
+MiniMax's prompt guides, PAI's PDD module, ModelTC's Turbo scripts and ByteDance's LatentSync sources. These files
+aren't shipped here because they belong to MiniMax, Video Rebirth, Pruna, Alibaba PAI, ModelTC, ByteDance and the
+adapter's publisher. Fetch the pinned fixtures (about 50 MB) to run the release and prompt-guide tests. With these
+fixtures and the `latentsync` extra, the remaining conditional skips are:
+- three need sparse attention's NVIDIA fixtures, made by `scripts/sol_attn_fixtures.ipynb` on a CUDA machine;
+- one is skipped where the CPU matmul returns +0 for a negative zero.
 
     uv run python scripts/fetch_test_fixtures.py   # writes tests/data/release/ (git-ignored)
-    uv run pytest
+    uv run --extra latentsync pytest
 
-Or point `H3MLX_FIXTURES` at a copy. Seven of the 91 also need `ffmpeg` and `ffprobe` on the `PATH`.
+Or point `H3MLX_FIXTURES` at a copy. Some tests also need `ffmpeg` and `ffprobe` on the `PATH`.
+The detector test uses the `latentsync` Python extra with a stand-in detector. The video runner needs both the
+extra and the `buffalo_l` model pack.
 
 The oracle is diffusers main at `d3d8af89` (P-H3-Image isn't in a diffusers release yet); its H3 code is 0.42.1's plus a
 tensor-parallel plan, and the H3 tests pass against both.
@@ -65,6 +91,11 @@ You need:
   `scripts/check_weights.sh` checks a local copy against its sizes and sha256s.
 - **For `--hyperflow`, the HyperFlow adapter:** `minimax_h3_hyperflow_8step_v1.0.safetensors` from
   `VideoRebirthAI/hyperflow`, revision `5bde94d7`. The run script checks its sha256 (`9297f450...f447`).
+- **Or for `--pdd`, PAI's adapter:** `MiniMax-H3-Ref2VA-Acc-8Step.safetensors` from `alibaba-pai/MiniMax-H3-Acc-LoRAs`,
+  revision `335001fb`. The run script checks its sha256 (`111c82e6...b18c`).
+- **Or for `--turbo`, LightX2V's adapter:** `minimax_h3_ref2v_turbo_4step_v0.1_bf16.safetensors` (4 calls) or
+  `minimax_h3_ref2v_turbo_8step_v1.0_768p_bf16.safetensors` (8 calls) from `lightx2v/Minimax-h3-Turbo`, revision
+  `ff0edf44`. The run script checks their sha256s (`9e642fc8...ae99`, `9bac880b...d2d2`).
 - **`ffmpeg` and `ffprobe`** with H.264 and AAC encoders. The script checks the writer before loading any model.
 - **A reference image and a prompt file.**
 
@@ -72,6 +103,12 @@ You need:
     uv run python scripts/run_ref2va.py --weights MiniMax-H3 --image ref.png --prompt-file prompt.txt \
         --height 576 --width 1024 --frames 124 --seed 0 --ref-short-edge 768 --out out/run \
         --hyperflow minimax_h3_hyperflow_8step_v1.0.safetensors
+
+**H3's prompt format** is documented in MiniMax's two prompt guides. Set `H3MLX_GUIDES_DIR` to your local
+MiniMax-H3 download, or pass its path with `--guides-dir`. The tool reads the guides from its `docs/` directory.
+`scripts/h3_prompt.py skeleton ref2va --frames 124 --ref picture:subject=ref.png "what happens"`
+prints the template and the rules for the task; fill it in, then `scripts/h3_prompt.py check ...` holds it to the
+format.
 
 `--plan-only` prints the sizes a run would use without reading any weights. The script writes `video.mp4` (with sound),
 `audio.wav`, the final latents and a `run.json` with per-stage times and memory.
@@ -249,14 +286,73 @@ fix, one person's face reached a face-recognition similarity (cosine) of 0.73 to
 away): one subject, three prompts, one seed. At 768 the adapters learned the face's structure and styling, not fine
 skin detail or small marks. §14 of the guide has the runs, the table and what is not done.
 
+## LatentSync (lip-sync)
+
+ByteDance's [LatentSync 1.6](https://github.com/bytedance/LatentSync) (at `a229c39`) takes a video with a face and an
+audio track, and repaints the mouth so the lips follow the audio.
+
+How it works:
+- A Stable-Diffusion-1.5-shaped 3D UNet hears the audio through Whisper-tiny's encoder.
+- It works on a 512x512 aligned face crop, in the latent space of the SD VAE: DDIM, 20 steps, guidance 1.5, in
+  16-frame chunks.
+- The new mouth is pasted back into the frame.
+
+The model targets the mouth. The pipeline resamples the aligned face crop, blends it into the source frame and
+re-encodes the video, so pixels elsewhere can also change.
+
+You need:
+- **The weights:** `ByteDance/LatentSync-1.6` on Hugging Face at revision `c42c7e6`: `latentsync_unet.pt` (5.1 GB)
+  and `whisper/tiny.pt`.
+  - Convert the UNet once with `scripts/convert_latentsync.py`. It checks the key schema against ByteDance's own module,
+    fetched by `scripts/fetch_test_fixtures.py`.
+  - Put the one converted `.safetensors` and `whisper/tiny.pt` in a single folder.
+- **The VAE:** `stabilityai/sd-vae-ft-mse` at a pinned revision, fetched on the first run.
+- **The face detector:** InsightFace's `buffalo_l` pack. The setup script fetches it and checks its pinned sha256
+  before extracting it.
+- **`ffmpeg`.** Video is read at 25 fps (the model's rate) and audio at 16 kHz.
+
+    uv sync --extra latentsync
+    uv run python scripts/fetch_test_fixtures.py
+    uv run python scripts/latentsync_setup.py buffalo
+    mkdir -p weights/latentsync/whisper
+    uv run python scripts/convert_latentsync.py latentsync_unet.pt weights/latentsync/latentsync_unet.safetensors
+    cp whisper/tiny.pt weights/latentsync/whisper/
+    uv run python scripts/run_latentsync.py --video take.mp4 --audio line.wav --out synced.mp4 \
+        --weights-dir weights/latentsync --steps 20 --guidance 1.5 --seed 1247 --dtype float32
+
+`--plan-only` reads the media and prints the output frame and chunk counts, frame rate, resolution, sampler settings,
+dtype, input paths and model resources without loading weights. A missing face in a required frame stops the run.
+
+**Measured on an M3 Ultra:**
+- A 4-second clip at 1024x576 (102 frames once matched to the audio's length), float32, 20 steps: 8 minutes 11
+  seconds, with an MLX peak of 25.5 GB and a process RSS of 7.3 GB.
+- A UNet call in bf16 is 14% faster than in float32 and peaks at half the memory. Lip quality in bf16 hasn't been
+  checked.
+
+**How it was checked:**
+- On the released weights, one UNet call matches ByteDance's module to a relative L2 of 6.0e-7.
+- The same clip and seed ran through ByteDance's own pipeline, on CPU in float32 (`scripts/latentsync_upstream.py`;
+  `scripts/latentsync_upstream_venv.py` builds its environment). On that clip `scripts/latentsync_compare.py` puts the
+  port at a mean PSNR of 37.5 dB over the mouth and 41.7 dB outside it. In the lowest-scoring frames the mouth shapes
+  and teeth match; the difference is fine texture at the lip and beard edges.
+- Not checked: a CUDA float16 reference, and quality in bfloat16 or float16.
+- The guide is [`docs/porting-latentsync.md`](docs/porting-latentsync.md).
+
 ## Licence
 
-The code is under the Apache License 2.0 ([`LICENSE`](LICENSE)). Parts are translated from, or quote, diffusers
-(its P-H3-Image code is Pruna AI's), HyperFlow, PEFT, mlx-vlm and torchaudio. Their notices are in
-[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md), and [`NOTICE`](NOTICE) says what came from where. The MiniMax H3
+The code is under the Apache License 2.0 ([`LICENSE`](LICENSE)). Parts are translated from, or quote, diffusers (its
+P-H3-Image code is Pruna AI's), HyperFlow, PEFT, MLX, NVIDIA's Sol-Attn, Alibaba PAI's VideoX-Fun, ModelTC's Turbo
+scripts, ByteDance's LatentSync, Tencent Music's MuseTalk, OpenAI's Whisper, mlx-vlm and torchaudio. Their notices are
+in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md), and [`NOTICE`](NOTICE) says what came from where. The MiniMax H3
 and P-H3-Image weights and release files are not included. MiniMax H3 comes under MiniMax's own licence, which has
 territory exclusions, so read it before you use them. P-H3-Image's transformer, VAE, text connector and text encoder
-come under that same licence, with the text encoder's Qwen3-VL-4B parts and the prompt upsampler (based on
-Qwen3.5-9B) under the Apache License 2.0: see the
-[NOTICE](https://huggingface.co/PrunaAI/P-H3-Image/blob/7f98acef503cf2bcfba821a78cb1cf1a9928b2df/NOTICE) in its
-release.
+come under that same licence, with the text encoder's Qwen3-VL-4B parts and the prompt upsampler (based on Qwen3.5-9B)
+under the Apache License 2.0: see the
+[NOTICE](https://huggingface.co/PrunaAI/P-H3-Image/blob/7f98acef503cf2bcfba821a78cb1cf1a9928b2df/NOTICE) in its release.
+
+LatentSync needs files this repo doesn't include, each under its own terms:
+- the LatentSync 1.6 checkpoint (its model card: openrail++);
+- the SD VAE (MIT);
+- Whisper tiny (MIT);
+- InsightFace's `buffalo_l` face detector, which InsightFace makes available "for non-commercial research purposes
+  only".

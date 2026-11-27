@@ -3,15 +3,19 @@ name = "h3mlx"
 version = "0.0.1"
 description = "MiniMax H3 and P-H3-Image in MLX, op by op, tested against diffusers"
 license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"]
 requires-python = ">=3.11,<3.14"
 # torch (CPU): the seeded noise and torchaudio's resampler; transformers + torchvision: the Qwen3-VL tokenizer and
 # processor; pillow: image references. The models themselves run in MLX.
 dependencies = ["mlx>=0.32.4", "numpy>=2", "mlx-vlm==0.7.11", "torch>=2.8", "torchvision", "transformers>=5.14", "pillow"]
 
+[project.optional-dependencies]
+latentsync = ["diffusers>=0.32.2", "kornia==0.8.0", "onnxruntime>=1.21", "insightface==0.7.3"]
+
 [dependency-groups]
 # diffusers main pinned: P-H3-Image (PH3Image*) is not in a release yet; the H3 code there is 0.42.1 plus a tensor-parallel plan
 # and a scale_noise precision note (checked: the H3 tests pass against both).
-dev = ["pytest>=8", "diffusers @ git+https://github.com/huggingface/diffusers@d3d8af89e5b08a352cf47bba3a451c5fed9a49b1", "peft"]
+dev = ["pytest>=8", "kornia==0.8.0", "diffusers @ git+https://github.com/huggingface/diffusers@d3d8af89e5b08a352cf47bba3a451c5fed9a49b1", "peft", "einops==0.7.0"]
 
 [build-system]
 requires = ["hatchling"]

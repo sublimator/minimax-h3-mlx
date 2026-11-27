@@ -1,0 +1,144 @@
+{% set SRC = '../ref-latentsync' %}
+
+## The VAE
+
+LatentSync paints in the latent space of `stabilityai/sd-vae-ft-mse` and decodes back to the face crop. The
+pipeline's three uses of it are the same formula.
+
+{{ code('latentsync/pipelines/lipsync_pipeline.py', function='LipsyncPipeline.decode_latents', root=SRC) }}
+{{ code('latentsync/pipelines/lipsync_pipeline.py', function='LipsyncPipeline.prepare_mask_latents', root=SRC) }}
+{{ code('latentsync/pipelines/lipsync_pipeline.py', function='LipsyncPipeline.prepare_image_latents', root=SRC) }}
+
+After encoding, the pipeline samples the posterior and computes `(sample - shift_factor) * scaling_factor`. Decode
+undoes that, `z / scaling_factor + shift_factor`, and calls `decode`. The mask is resized to the latent grid and
+concatenated with the encoded masked and reference images. `vae_scale_factor` is 8, so a 512 crop is a 64 latent.
+
+{{ code('src/h3mlx/latentsync/vae.py', function='encode') }}
+{{ code('src/h3mlx/latentsync/vae.py', function='decode') }}
+{{ code('src/h3mlx/latentsync/vae.py', function='scale_latents') }}
+{{ code('src/h3mlx/latentsync/vae.py', function='unscale_latents') }}
+
+The port is diffusers' `AutoencoderKL` for this config: the down and up resnets, the stride-2 downsample with one
+zero on the right and the bottom, nearest ×2 then a 3×3, the 1×1 quant convolutions, and the mid-block
+self-attention. That attention is one head (the head dim is the channel count), group norm, a float32 softmax, and
+a residual. Log-variance is clamped to [-30, 20], as `DiagonalGaussianDistribution` does. The Hub revision of
+`sd-vae-ft-mse` is `SD_VAE_FT_MSE_REVISION` (`31f26fdeee1355a5c34592e401dd41e45d25a493`). The weights are not in
+this repo.
+
+`test_encode_matches_the_distribution_and_the_pipeline_scaling` and `test_decode_matches_after_unscaling` build a tiny
+`AutoencoderKL` (two levels, 4 then 8 channels, group norm of 2) with the mid attention off and on, copy its weights,
+and compare mean, clamped log-variance, the scaled latent, and the decode, at 1e-4. On the real weights,
+`scripts/latentsync_vae_check.py` encodes and decodes one 64×64 float32 image with Torch on CPU and MLX on its default
+device. One run of that script printed a max abs decode error of 2.162e-05.
+
+## Whisper and the audio windows
+
+The conditioner is Whisper-tiny's audio encoder, not the decoder. `Audio2Feature`, which LatentSync adapted from
+MuseTalk, then cuts a window out of that feature for each video frame.
+
+{{ code('latentsync/whisper/whisper/model.py', function='AudioEncoder.forward', root=SRC) }}
+{{ code('latentsync/whisper/audio2feature.py', function='Audio2Feature.get_sliced_feature', root=SRC) }}
+{{ code('latentsync/whisper/audio2feature.py', function='Audio2Feature.feature2chunks', root=SRC) }}
+{{ code('latentsync/whisper/audio2feature.py', function='Audio2Feature.crop_overlap_audio_window', root=SRC) }}
+
+The encoder applies two convolutions (the second at stride 2), GELU, sinusoidal positions and four residual blocks of
+width 384. Conditioning keeps the residual stream before the final layer norm: the embedding and each block's output,
+five states for every 20 ms step. A frame at `vid_idx` reads ten steps, the half-open interval `[center - 4, center +
+6)` at 50 Hz with `center = int(vid_idx * 50 / fps)`, clamped to the feature. Ten steps times five states gives the
+frame's 50 tokens of width 384. The released `audio_feat_length` of `[2, 2]` sets that window: two frames before and two
+after at 25 fps, two steps per frame, plus the frame's own. Inference uses `feature2chunks`, which walks frames until
+the center passes the end. `crop_overlap_audio_window` is the training path: it stacks `num_frames` of those windows
+from a start index.
+
+{{ code('src/h3mlx/latentsync/audio.py', function='encoder_embeddings') }}
+{{ code('src/h3mlx/latentsync/audio.py', function='feature_chunks') }}
+
+The encoder matches a tiny random `AudioEncoder` (8 mels, context 8, width 16, 2 heads, 1 layer) at 1e-4
+(`test_whisper_encoder_matches_a_tiny_random_model`). The windows are indexing, so
+`test_audio_windows_match_audio2feature` compares them to `Audio2Feature` exactly, on a random feature array. Both
+oracle modules, the Whisper copy LatentSync vendors and its `Audio2Feature`, are fetched by
+`scripts/fetch_test_fixtures.py` into `tests/data/release/latentsync/` at `a229c394`; both tests skip without them. The
+checkpoint `whisper/tiny.pt` comes with the weights at `c42c7e6c` and isn't fetched here.
+
+## Faces, the aligner, and the mouth mask
+
+The runtime extra supplies InsightFace and ONNX Runtime. The CPU detector uses a 512-pixel detection size
+and selects the largest face passing the confidence, integer box size and aspect filters. It averages the two
+brows and the nose from the 106 landmarks. A similarity fit maps the rounded centers onto the three template
+points. The translation carries 20% of the previous nose residual and 80% of the current one.
+
+{{ code('src/h3mlx/latentsync/faces.py', function='choose_face') }}
+{{ code('src/h3mlx/latentsync/faces.py', function='three_points') }}
+
+The fit is this port's own closed form, not a translation of upstream's SVD. With the three source points and the three
+template points each centered, let `dot` be the sum of their dot products and `cross` the sum of their 2-D cross
+products. A rotation through θ scores `dot·cos θ + cross·sin θ`, which is largest at θ = `atan2(cross, dot)`. That angle
+is always a proper rotation, never a reflection. The scale is the ratio of the two centered spreads. Upstream measures
+the nose residual in units of `torch.std` over the six centered coordinates, which divides by 5 (N − 1); the port uses
+the same units. `test_affine_matches_alignrestore_including_the_carried_bias` compares the matrix and the carried bias
+with the pinned CPU aligner.
+
+{{ code('src/h3mlx/latentsync/faces.py', function='affine_from_points') }}
+
+The forward warp uses float32 bilinear sampling, a gray border, uint8 truncation and a square Lanczos resize.
+The fixed mask is white over the pixels to retain. For restoration, the composited crop is resized with
+antialiased bicubic interpolation and inverse-warped in normalized space. The result is clamped to the pixel
+range and blended into the original with an eroded, feathered mask. Tests compare fractional warps and
+over-range synthetic pixels directly with the pinned processor, using generated landmarks.
+
+{{ code('src/h3mlx/latentsync/faces.py', function='mouth_mask') }}
+
+## Video, audio, and the 16-frame loop
+
+The first video stream is transcoded at 25 fps and CRF 18, then decoded in RGB at its display dimensions.
+Whisper reads signed 16-bit mono PCM at 16 kHz, normalized to float32. Each feature window produces one output
+frame, including the repeated windows at the end. Shorter audio trims the video before face detection. Longer
+audio reuses the source frames, crops and transforms in alternating forward and reverse order.
+
+{{ code('src/h3mlx/latentsync/io.py', function='read_video') }}
+{{ code('src/h3mlx/latentsync/io.py', function='read_audio') }}
+
+The default sampler takes 20 DDIM steps with guidance 1.5 and DeepCache off. One spatial noise frame is drawn
+for the entire clip. Each chunk of up to 16 frames draws two batches of posterior noise, first masked, then
+reference. The VAE evaluates one image at a time using the corresponding draw. Guidance stacks silent then
+conditioned audio. The denoiser receives noisy latents, the mask, masked-image latents and reference latents.
+
+{{ code('src/h3mlx/latentsync/pipeline.py', function='sync_chunk_latents') }}
+{{ code('src/h3mlx/latentsync/pipeline.py', function='paste_mouth') }}
+
+The port encodes every rendered frame at CRF 13, then muxes at CRF 18 with one AAC track, mono at 16 kHz,
+trimmed to the output frame duration. Short audio leaves the remaining generated video frames intact.
+
+## Run a clip
+
+Run the following commands from the h3mlx repository with ffmpeg and ffprobe on your path. Supply the input
+video and replacement audio in `VIDEO` and `AUDIO`, and set `PORT_OUT` and `REFERENCE_OUT` to separate output
+files. `WEIGHTS` contains one converted UNet safetensors file and `whisper/tiny.pt` from the pinned release.
+
+```sh
+uv sync --frozen --no-dev --extra latentsync
+uv run --no-sync python scripts/latentsync_setup.py buffalo
+uv run --no-sync python scripts/run_latentsync.py --video "$VIDEO" --audio "$AUDIO" --out "$PORT_OUT" --weights-dir "$WEIGHTS"
+```
+
+Add `--plan-only` to inspect frame count, chunks and files before loading any model. The real run fetches
+the pinned SD VAE and defaults to float32. The detector pack's SHA-256 is
+`80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb28218a7b0ca2f`.
+
+For the CPU reference, set `REF` to the pinned upstream checkout, `REF_ENV` to a separate Python 3.11
+environment location and `CHECKPOINT` to the original UNet checkpoint. The wrapper runs upstream inference
+in a temporary working directory. Its aligner uses float32. CPU random draws and arithmetic differ from CUDA
+fp16. If decord is unavailable, ffmpeg decodes the mux audio. Whisper still performs its own file decode.
+Upstream loads its face detector from `$REF/checkpoints/auxiliary`, so put the checked pack there first; otherwise
+InsightFace downloads an unchecked copy into the checkout.
+
+```sh
+uv run --no-sync python scripts/latentsync_setup.py buffalo --root "$REF/checkpoints/auxiliary"
+uv run --no-sync python scripts/latentsync_upstream_venv.py --ref "$REF" --venv "$REF_ENV"
+"$REF_ENV/bin/python" scripts/latentsync_upstream.py --ref "$REF" --video "$VIDEO" --audio "$AUDIO" --out "$REFERENCE_OUT" --checkpoint "$CHECKPOINT" --whisper "$WEIGHTS/whisper/tiny.pt"
+uv run --no-sync python scripts/latentsync_compare.py --source "$VIDEO" --port "$PORT_OUT" --upstream "$REFERENCE_OUT"
+```
+
+The comparison requires matching frame counts and display dimensions. It uses the source video's alignment
+and per-frame inverse transform to place the mouth mask, then measures PSNR over the mouth and its full-frame
+complement. A perfect match scores infinity. An empty region raises an error.

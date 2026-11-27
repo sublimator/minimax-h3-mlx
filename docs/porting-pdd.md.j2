@@ -1,0 +1,181 @@
+{# Porting guide: PDD (Alibaba PAI's Parallel Decoding Distillation, the MiniMax-H3 8-step Acc LoRAs) -> h3mlx.pdd.
+   Render from the repo root, after committing the code it quotes:
+     projected-source render docs/porting-pdd.md.j2 docs/porting-pdd.md
+   The original side quoted here is a checkout beside this repo, so its extracts carry GitHub permalinks:
+     ../ref-videox-fun  github.com/aigc-apps/VideoX-Fun at 98fffa929bb373edcbfa3620e9aa05cd65a53103 (Apache-2.0):
+                        videox_fun/utils/lora_utils_pdd.py (the grid, the plans, the heads, the LoRA) and
+                        videox_fun/models/minimax_h3_pdd.py (the H3 glue: heads attached, plans set, loader, step callback)
+   Not quoted: PAI's inference module, minimax_h3_pdd.py in huggingface.co/alibaba-pai/MiniMax-H3-Acc-LoRAs at
+   335001fb. It is the tests' oracle, but at that revision the repo is under the MiniMax H3 Community License, whose
+   terms (territory exclusions among them) are incompatible with redistributing it inside this Apache-2.0 repo. So
+   it is a pinned link (PAI_URL), described in prose only: no code() takes it as a root. VideoX-Fun publishes the
+   same maths under Apache-2.0; where its code and PAI's module differ in a way that matters to the port, the text
+   says so. #}
+{% set VXF = '../ref-videox-fun' %}
+{% set VXF_UTILS = 'videox_fun/utils/lora_utils_pdd.py' %}
+{% set VXF_H3 = 'videox_fun/models/minimax_h3_pdd.py' %}
+{% set VXF_URL = 'https://github.com/aigc-apps/VideoX-Fun/blob/98fffa929bb373edcbfa3620e9aa05cd65a53103' %}
+{% set PAI_URL = 'https://huggingface.co/alibaba-pai/MiniMax-H3-Acc-LoRAs/blob/335001fb9e5455d68a0caa18ec2e319072150328/minimax_h3_pdd.py' %}
+# Porting PDD to MLX: Alibaba PAI's 8-step acceleration → `h3mlx.pdd`
+
+Alibaba PAI released **MiniMax-H3-Acc-LoRAs**: H3 in 8 transformer calls instead of 49, trained with **Parallel
+Decoding Distillation** (PDD, arXiv 2607.26004). It is the second 8-step acceleration in this port, after Video
+Rebirth's HyperFlow (`docs/porting-hyperflow.md`), and it works differently. HyperFlow conditions each step on a second
+time and uses its own sigma grid. PDD keeps H3's standard grid, but its output layers predict a whole block of the
+trajectory at once. This guide maps PDD's inference code onto the port, side by side: the original first, then the
+port, then what changed and which test ties them together. It assumes the main guide (`docs/porting.md`).
+
+**Sources, pinned.**
+
+| what | where | pin |
+| --- | --- | --- |
+| the same maths, refactored, with the training code (Apache-2.0): **quoted here** | github.com/aigc-apps/VideoX-Fun, [`{{ VXF_UTILS }}`]({{ VXF_URL }}/{{ VXF_UTILS }}) and [`{{ VXF_H3 }}`]({{ VXF_URL }}/{{ VXF_H3 }}) | `98fffa929bb373edcbfa3620e9aa05cd65a53103` |
+| the inference module, beside the weights: **the tests' oracle, linked, not quoted** | [`minimax_h3_pdd.py`]({{ PAI_URL }}) in Hugging Face `alibaba-pai/MiniMax-H3-Acc-LoRAs` (MiniMax H3 Community License) | `335001fb9e5455d68a0caa18ec2e319072150328` |
+| the weights | `MiniMax-H3-Ref2VA-Acc-8Step.safetensors`, 1,372,450,680 bytes, the Hugging Face repo | sha256 `111c82e6…b18c` (`pdd.KNOWN_SHA256`) |
+
+**Run, as the oracle.** PAI's module is plain PyTorch with no dependency beyond torch. It was read in full, then
+used as the tests' oracle: `scripts/fetch_test_fixtures.py` fetches it at the pinned revision, and `tests/test_pdd.py`
+injects it into a tiny diffusers transformer and drives it with its own forward hook. Ours has run on the real
+weights (§7). Not done: a run of PAI's own pipeline on them (it needs CUDA).
+
+**Quoted, from VideoX-Fun.** PAI's module comes under the MiniMax H3 Community License, so this Apache-2.0 repo links
+it and does not quote it. The extracts below are VideoX-Fun's, which holds the same grid, plans, heads and LoRA under
+the Apache License 2.0. The tests import PAI's module, not VideoX-Fun's. Where a quoted body differs from PAI's in a
+way that matters to the port, the section says so: the class names, a teacher path for training, a step callback in
+place of PAI's forward hook, and the loader.
+
+## 1. What PDD is
+
+A flow model's sampler integrates a velocity along a time grid. PDD splits the grid into `N = 32` intervals in blocks
+of `L = 4`, and trains the model so one call predicts **every interval's mean velocity in the next block** at once.
+The backbone gets a LoRA; the two output layers (video and audio) become `N` heads, one per interval. A sampling step
+then fuses its block's 4 heads, weighted by the intervals' lengths, into one Euler velocity across the block. So
+`N / L = 8` calls cover the trajectory, on the grid H3's scheduler builds with `N / L + 1 = 9` points.
+
+## 2. The grid and the plans
+
+{{ code(VXF_UTILS, function='shifted_sigma', root=VXF) }}
+{{ code(VXF_UTILS, function='pdd_time_grid', root=VXF) }}
+{{ code(VXF_UTILS, function='pdd_sampling_plan', root=VXF) }}
+
+{{ code('src/h3mlx/pdd.py', function='torch_linspace_f64') }}
+{{ code('src/h3mlx/pdd.py', function='time_grid') }}
+{{ code('src/h3mlx/pdd.py', function='sampling_plan') }}
+
+Their bodies are PAI's line for line; only the docstrings differ. The grid is float64 upstream. NumPy's `linspace`
+differs from torch's in the last bit, so the port takes the float64 `linspace` from torch itself (CPU torch is
+already a dependency, for the seeded noise); it runs on every Python the package supports.
+`test_time_grid_is_upstreams_bit_for_bit` and `test_sampling_plan_is_upstreams_bit_for_bit`
+compare both bit for bit, at the released shifts (12 and 3) and others.
+
+A plan is a row of `N` weights: the block's intervals, each over the block's span, zeros elsewhere. Every 4th point of
+the 32-interval grid is a point of the 9-point grid H3's scheduler builds (the shift is applied pointwise to an evenly
+spaced sigma), so a call's block runs between two of the scheduler's sigmas: the same boundaries mathematically,
+though the plan's float64 grid and the scheduler's float32 sigmas differ by up to 2.5·10⁻⁸ in this release.
+
+## 3. The parallel heads
+
+{{ code(VXF_UTILS, function='PDDParallelHead.__init__', root=VXF) }}
+{{ code(VXF_UTILS, function='PDDParallelHead.set_plan', root=VXF) }}
+{{ code(VXF_UTILS, function='PDDParallelHead.forward', root=VXF) }}
+{{ code(VXF_H3, function='attach_parallel_decoder', root=VXF) }}
+
+{{ code('src/h3mlx/pdd.py', function='fuse_head') }}
+{{ code('src/h3mlx/pdd.py', function='Heads.begin_call') }}
+
+Upstream fuses the heads inside the layer's forward: the plan cast to the heads' dtype, contracted with the `N` stacked
+weights and biases. VideoX-Fun's head also keeps the layer it replaced, as a frozen teacher for training
+(`pdd_teacher_mode`); PAI's head has no teacher path, and neither has the port. PAI names the class
+`MiniMaxH3ParallelHead`, as the port's docstrings do; VideoX-Fun keeps that name as an alias of `PDDParallelHead`. The
+port fuses the heads before each call and writes the result as the ordinary `proj_out` and `audio_proj_out` weights,
+so `dit_outputs` runs unchanged. The `N` heads live in the state dict as `<head>.pdd_weight`
+and `.pdd_bias`. Diffusers keeps both output layers in float32 (`_keep_in_fp32_modules`), and so does this port's
+loader. The heads therefore load as float32, and the plan is cast to float32 before the contraction, as upstream.
+`test_fused_head_is_upstreams` compares the fused layer's output.
+
+## 4. The LoRA
+
+{{ code(VXF_UTILS, function='PDDLoRALinear.forward', root=VXF) }}
+{{ code(VXF_UTILS, function='add_pdd_lora', root=VXF) }}
+
+{{ code('src/h3mlx/pdd.py', function='plan_from_keys') }}
+{{ code('src/h3mlx/pdd.py', function='check') }}
+{{ code('src/h3mlx/pdd.py', function='attach') }}
+
+`PDDLoRALinear` is `y = base(x) + (alpha / rank) · up(down(x))`, with the adapter cast to the activations' dtype. That is
+`ops.plinear`'s adapter path (main guide, §2) with `lora_A = lora_down` and `lora_B = lora_up`. `plinear` casts the
+activations to the adapter's dtype instead, so `attach` stores each adapter in its Linear's dtype, which in this
+pipeline is the activations' dtype. The released scaling is 64 / 64 = 1, so no `lora_scaling` is stored.
+VideoX-Fun's `enabled` switch turns the adapter off for its training teacher; PAI's `LoRALinear` has no switch and
+always applies the adapter, as the port does.
+
+`add_pdd_lora` selects targets by *suffix* (`name.endswith`), as PAI's `add_lora` does with the same body, so the
+released file also adapts the token refiner's Linears (its 2 blocks) and every block's AdaLN projection: 362 adapted
+Linears, so 724 LoRA tensors, plus the 4 head tensors, 728 in the file. `check` requires every adapter to land on a
+Linear the forward routes through `plinear` (`lora.wired_shapes`), with the file's rank and that Linear's shape, and
+both heads as `(N, out, in)` and `(N, out)`. A key the parallel decoder would not have is refused, as upstream's
+loaders refuse unexpected keys (§6). `test_every_upstream_target_is_a_wired_linear_here` attaches everything PAI's
+injection creates on a tiny model.
+
+## 5. Arming the heads on every call
+
+{{ code(VXF_H3, function='set_parallel_plan', root=VXF) }}
+{{ code(VXF_H3, function='pdd_step_callback', root=VXF) }}
+
+{{ code('src/h3mlx/pdd.py', function='PDDMeta.schedules') }}
+
+VideoX-Fun arms call 0's plan when the callback is built, and the pipeline's step-end callback arms the next block
+after each step, up to the last. PAI's module arms from a forward hook instead, which its loader (`apply_pdd_lora`)
+registers on the transformer: block 0 at injection, the next block after every forward, and block 0 again after the
+last, so the next video starts armed. The port has no module hooks, so `denoise` calls `heads.begin_call(i, params)`
+before each call. That is the same place the sparse-attention policy is told the call index
+(`docs/porting-sol-attn.md` §8). PAI's script calls the pipeline with `num_inference_steps = nfe + 1`; VideoX-Fun's
+pipeline takes `nfe` and adds the terminal point itself. `PDDMeta.schedules()` is `Schedules.make(nfe + 1)` at the
+release's shifts, the same 9-point grid (`test_meta_from_the_released_metadata`). VideoX-Fun's callback takes its
+block as `N` over the call count, so it also runs other counts that divide `N` (`pdd_num_inference_steps`); PAI's
+module and the port run the trained `N / L`.
+
+`test_one_forward_with_pais_lora_and_heads` injects PAI's LoRA and heads into a tiny diffusers transformer, randomises
+them, arms a plan and compares one forward with ours at two different calls (2·10⁻⁴). It also checks that the adapters
+change the output. `test_a_whole_denoise_loop_driven_by_pais_hook` registers PAI's own `_PDDStepArm` on that model and
+runs test_denoise's torch loop with diffusers' scheduler at `nfe + 1` points, against our `denoise` with `heads`
+(5·10⁻⁴ on the final rows). These tests run in float32. The real run's mix (a bf16 backbone and adapters, float32
+heads) is not tested against PAI here.
+
+`denoise` holds the two halves together. Weights carrying PDD heads without `heads` would run the base model's
+output layers, and `heads` without PDD weights has nothing to fuse; both are refused, as is a schedule whose length
+is not `nfe`. The fused heads are written into a copy of the weights, so the caller's dict is left as it was
+(`test_denoise_holds_the_heads_and_the_weights_together`).
+
+## 6. The file and the run script
+
+{{ code(VXF_H3, function='load_pdd_lora', root=VXF) }}
+
+{{ code('src/h3mlx/pdd.py', function='PDDMeta.from_metadata') }}
+{{ code('src/h3mlx/pdd.py', function='load') }}
+
+VideoX-Fun's loader reads its configuration from a `pdd_config.json` beside the weights, or falls back to the
+released defaults (`load_pdd_config`); PAI's loader does the same. Both load with `strict=False` and refuse a key the
+parallel decoder lacks: VideoX-Fun with an `assert`, PAI's module with a `RuntimeError`. The released `.safetensors`
+carries the same five values in its metadata, which the port reads instead.
+`scripts/run_ref2va.py --pdd FILE` checks the header against the transformer before any weights are read (the plan,
+including `--plan-only`, stops there); a generating run then hashes the file. A file under a released name must have the released sha256; any other name is hashed and logged. It attaches
+the LoRA and heads and runs `nfe` calls. It refuses the FL2VA file by its released name (same shapes, trained on
+the keyframe transformer), `--steps`, and `--hyperflow` or `--turbo` beside it, and `--decode-from` (a
+re-decode reads only the saved rows). With `--sparse` it requires `--sparse-dense-steps`: the default dense-call
+counts are for 50 calls (NVIDIA) and HyperFlow's 8, and none is validated for PDD (`test_run_script_with_pdd`).
+
+## 7. What is not established
+
+- **On the real weights: one shot so far.** The tests use tiny random models. On an M3 Ultra, the released Ref2VA file
+  runs at 1024×576, 124 frames, in 16.3 min (8 calls at 110 s; HyperFlow's take 16.6 min at 113 s). A blind
+  comparison on one fast-orbiting shot at three seeds ranked PDD ahead of HyperFlow and LightX2V's Turbo 4-step: a
+  centred orbit and the closest return to its first frame in all three seeds, where one HyperFlow seed orbited the
+  wrong way. The references differed: PDD and HyperFlow used a 768 px short edge (a 1376×768 reference), Turbo its
+  trained `match` sizing (1024×576). One shot, and a moving one, says little about picture quality; a still-camera
+  comparison is next.
+- **The FL2VA file** (`MiniMax-H3-FL2VA-Acc-8Step.safetensors`) is the same format for the keyframe pipeline. Only the
+  ref2va path is wired here.
+- **Speed.** The LoRA is unmerged, like HyperFlow's, so each call pays for the adapters: rank 64 here against
+  HyperFlow's 256. Fusing the heads before each call (one small contraction per head) has not been timed. Merging
+  is not done.

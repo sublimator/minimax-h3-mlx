@@ -1,5 +1,5 @@
 {# Porting guide: P-H3-Image (Pruna AI's image model on MiniMax H3) -> h3mlx.
-   Render from the repo root:  projected-source render --no-header docs/porting-p-h3-image.md.j2 docs/porting-p-h3-image.md
+   Render from the repo root, after committing the code it quotes:  projected-source render docs/porting-p-h3-image.md.j2 docs/porting-p-h3-image.md
    The original side is a sparse checkout of huggingface/diffusers at main commit d3d8af89 (P-H3-Image is not in a
    release yet) beside this repo at ../diffusers-main: the same commit the tests import. mlx-vlm is the v0.7.11 checkout
    at ../mlx-vlm, as in docs/porting.md. No markers were added upstream, so those permalinks point at upstream lines
@@ -123,9 +123,9 @@ presentation error.
 ## 4. Edit sizes
 
 An edit resizes every picture twice: for the VAE, each keeps its own size unless it is under 1 MP or over 8 MP; for the
-text encoder, each goes to about 1 MP. Without `height` and `width`, the canvas is Picture 1's VAE size, scaled up to at
-least 4 MP. Sides are multiples of 32 throughout (the VAE's 16 times the patch's 2). Passing `height` and `width` sets
-the canvas only; the pictures keep their sizes.
+text encoder, each goes to about 1 MP. Without `height` and `width`, Picture 1's VAE size is itself scaled up to at
+least 4 MP, and the canvas takes that size. Sides are multiples of 32 throughout (the VAE's 16 times the patch's 2).
+Passing `height` and `width` sets the canvas only; the pictures stay on the 1-8 MP rule.
 
 {{ code(P + 'before_encoder.py', function='_size_at_area', root=DM) }}
 {{ code(P + 'before_encoder.py', function='_size_in_area_range', root=DM) }}
@@ -169,7 +169,7 @@ the generated image rows share the slot after the last picture (the two audio la
 
 {{ code(P + 'before_denoise.py', function='PH3ImageEditPrepareLayoutStep.build_edit_packed_sequence', root=DM) }}
 
-Ours calls the two packers the video pipeline uses (main guide §1), so no layout code is new:
+Ours calls H3's two packers in `packing.py` (main guide §1), so no layout code is new:
 
 {{ code('src/h3mlx/image.py', marker='layout') }}
 
@@ -206,7 +206,7 @@ The image VAE keeps H3's encoder and latent space and swaps the decoder. H3's Vi
 {{ code(H3VAE, function='MiniMaxH3VideoViTDecoder3d.forward', root=DM) }}
 
 P-H3-Image's decodes one frame. Each image-latent token becomes a 16 × 16 block, and every one of them sits at one
-fixed time coordinate: the one H3's decoder gives the first frame of a 7-frame window. The register tokens and the
+fixed time coordinate: the one H3's decoder gives the first latent frame of a 7-latent-frame window. The register tokens and the
 zero token appended after them sit at position 0 in both decoders, and are dropped before the pixels.
 
 {{ code(PVAE, var='FRAME_POSITION', root=DM) }}
@@ -335,7 +335,7 @@ projections) and the same speed.
 
 **Quantized weights (ours).** `generate(quantize=8)` or `4` replaces the 312 attention and feed-forward matrices of the
 50 blocks and the token refiner (40 GB of the transformer's 66 GB) with MLX affine-quantized ones, after the text and
-pictures are encoded so the text encoder is never resident beside them. `load.check_quantizable` refuses a matrix whose
+pictures are encoded (so with the run script's staged text encoder, the text model is never resident beside them). `load.check_quantizable` refuses a matrix whose
 input width isn't a multiple of the group (64), so none is left at full precision quietly; `ops.QuantizedWeight`
 computes in the dtype the dense product would promote to. The README gives the measured memory and the same seed's
 pictures. Neither the release nor diffusers does this, so there is nothing to compare against but our own bf16 path:

@@ -521,12 +521,14 @@ def dit_forward(
     text_indices: mx.array,
     cache: "ModulationCache | None" = None,
     endpoint: mx.array | None = None,
+    attend_for=None,
 ) -> tuple[mx.array, mx.array]:
     """MiniMaxH3Transformer3DModel.forward over one packed sequence. `p` is the state dict (diffusers names), `cfg`
     its config. Returns (video velocity rows, audio velocity rows) in the order of video_indices / audio_indices.
     With `cache`, the AdaLN tables come from it (the `adaln_proj` / `norm_out.linear` weights may then be absent).
     With HyperFlow attached (`hyperflow.attach`), `endpoint` holds each distinct timestep's endpoint r, aligned with
-    `timestep` (the distinct (t, r) pairs)."""
+    `timestep` (the distinct (t, r) pairs). `attend_for(i)`, if given, returns block i's attention (e.g.
+    `sparse.H3SparseAttention`); the token refiner always keeps `attention`."""
     hidden, heads = cfg["hidden_size"], cfg["num_attention_heads"]
     eps, qk_eps = cfg["norm_eps"], cfg["qk_norm_eps"]
     rotary = rope_cos_sin(position_ids, rope_inv_freq(cfg["rope_freq_dim"], cfg["rope_theta"]))
@@ -546,7 +548,8 @@ def dit_forward(
     adaln_indices = t_rows * MODALITY_NUM + token_tags
     for i in range(cfg["num_layers"]):
         x = dit_block(x, temb, adaln_indices, rotary, _sub(p, f"transformer_blocks.{i}."), heads, hidden, eps, qk_eps,
-                      modulation=None if cache is None else call_blocks[i])
+                      modulation=None if cache is None else call_blocks[i],
+                      attend=attention if attend_for is None else attend_for(i))
         mx.eval(x)  # one block's graph at a time: bounds activation memory at 20-50k rows
     #@@end adaln-rows-and-blocks
 

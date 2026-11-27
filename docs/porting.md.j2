@@ -1,8 +1,10 @@
 {# Porting guide: MiniMax H3, diffusers 0.42.1 -> h3mlx (MLX).
-   Render from the repo root:  projected-source render --no-header docs/porting.md.j2 docs/porting.md
+   Render from the repo root, after committing the code it quotes:  projected-source render docs/porting.md.j2 docs/porting.md
    The original side is a sparse checkout of huggingface/diffusers at tag v0.42.1 (commit 2a14339), sibling of this
    repo at ../diffusers, byte-identical to the 0.42.1 wheel (13 MiniMax H3 files compared by sha256). The tests now
-   import diffusers main at d3d8af89, whose H3 code is 0.42.1's plus a tensor-parallel plan. No markers were added on
+   import diffusers main at d3d8af89, whose H3 code is 0.42.1's plus a tensor-parallel plan and scheduler additions
+   (stochastic_sampling, shift_provided_sigmas, a float64 scale_noise) that leave the default Euler ref2va path as
+   0.42.1's. No markers were added on
    the diffusers side, so its permalinks point at upstream lines exactly. mlx-vlm likewise: a sparse checkout of
    Blaizzy/mlx-vlm tag v0.7.11 (527c513) at ../mlx-vlm, byte-identical to the installed package. #}
 {% set D = '../diffusers' %}
@@ -78,8 +80,8 @@ tests bound the differences; they do not promise bit-identity everywhere.
 | 5 s target (124 frames) | 37 latent frames, 207 audio latents per channel |
 
 Each visual reference adds **two** blocks of rows: its Qwen vision tokens in the text, and its VAE latent rows in the
-packed sequence. A review counted one 2048×2048 image with the prompt "A person smiles." at the default
-canvas and 124 frames: **45,914 rows**. That is 37,296 target video, 414 target audio, 4,096 image VAE rows and 4,108
+packed sequence. For one 2048×2048 image with the prompt "A person smiles." at the default
+canvas and 124 frames, the measured sequence had **45,914 rows**. That is 37,296 target video, 414 target audio, 4,096 image VAE rows and 4,108
 text/vision rows. A 480p (864×480) target has 14,985 video rows instead of 37,296.
 
 ---
@@ -163,9 +165,9 @@ training forward does, for the sake of the gather's gradient; that guide's §7.1
 
 The `silu` here runs on the f32 timestep embedding, and only its result is cast to the bf16 projection, as the
 original's comment explains. The place where a bf16 `silu` could round differently is the feed-forward gate. There our
-`silu` computes in f32 and rounds once, as torch's does. Before this, a review found a one-ulp difference at 304 of 1,001
+`silu` computes in f32 and rounds once, as torch's does. The earlier implementation differed by one ulp at 304 of 1,001
 bf16 values in [−5, 5]. (`plinear(x, p, "net.0.proj")` below is exactly `linear(x, p["net.0.proj.weight"])` unless the
-weight dict also carries a LoRA for that name; only HyperFlow does, see §9.)
+weight dict also carries a LoRA for that name: HyperFlow, PDD, Turbo or a trained adapter, see §9.)
 
 {{ code('src/h3mlx/ops.py', function='swiglu_ff') }}
 {{ code('src/h3mlx/ops.py', function='silu') }}
@@ -191,7 +193,8 @@ shows the two give the same rows in MLX, with a junk tail that does change the o
 {{ code('src/h3mlx/ops.py', function='dit_block') }}
 
 `modulation=` lets a precomputed table replace the per-step projection (§2.6). `take=` is the gather of the tables'
-rows, as in `modulate`.
+rows, as in `modulate`. `attend=` is the attention itself: `attention` unless the caller passes another (the
+training forward, `docs/porting-lora-training.md`; sparse attention, `docs/porting-sol-attn.md`).
 
 ### 2.5 The whole forward
 
@@ -207,7 +210,9 @@ the packed buffer:
 The AdaLN rows, then the 50 blocks. Each block is evaluated before the next is built, so MLX's lazy graph never spans
 more than one block. This does not cap the sequence length or the total memory. Without HyperFlow, `endpoint` is
 `None` and `two_time_embedding` is exactly `timestep_embedding` (time_proj, then time_embedder); with it, it is
-HyperFlow's two-time embedder (§9 and `docs/porting-hyperflow.md` §3):
+HyperFlow's two-time embedder (§9 and `docs/porting-hyperflow.md` §3). Every block's attention is the dense `attention`
+unless the caller passes `attend_for(i)`, which sparse attention uses (`docs/porting-sol-attn.md` §8); the token refiner
+always stays dense:
 
 {{ code('src/h3mlx/ops.py', marker='adaln-rows-and-blocks') }}
 
@@ -228,9 +233,11 @@ function, not a drop-in replacement for the module.
 ### 2.6 Ours only: the modulation cache (opt-in, not used by `ref2va`)
 
 The modulations depend only on the timestep, never on the latents. A run can therefore compute every block's tables
-up front for every model call it will make, and drop the `adaln_proj` weights.
+up front for every model call it will make, and drop the projections that make them: every block's `adaln_proj` and
+the final `norm_out.linear`.
 
-**What that saves.** The dropped projections hold 26.08 GB of `transformer_ref`'s 66.28 GB of bf16 parameters. The
+**What that saves.** The dropped projections hold 26.08 GB of `transformer_ref`'s 66.28 GB of parameters (26.02 GB
+of them `adaln_proj`). The
 tables cost 9.7 MB per timestep of each call (96,768 bf16 values in each of 50 blocks), so 1-2 GB for a 50-point
 schedule whose calls carry two to four distinct timesteps each. These are parameter bytes, not a measured peak.
 
@@ -310,7 +317,12 @@ The port does all three in one loop:
 {{ code('src/h3mlx/denoise.py', function='denoise') }}
 
 `tests/test_denoise.py` runs the port against a torch loop assembled from diffusers' own scheduler, row plan and
-transformer, for 3 and 5 grid points. The reference rows come back untouched.
+transformer, for 3 and 5 grid points. The reference rows come back untouched. Three things in the loop are not the
+official sampler's and are off unless asked for. `schedules.two_time` is HyperFlow's second time input
+(`docs/porting-hyperflow.md` §5-6). `heads=` is PDD's per-call output heads (`docs/porting-pdd.md` §5). The
+`attention=` argument is the hook for sparse attention (`docs/porting-sol-attn.md` §8): before each call the policy
+picks every block's attention. The port with an all-dense policy is bit-identical to the port with no policy
+(`tests/test_sparse.py::test_denoise_with_an_all_dense_policy_is_the_dense_denoise_bit_for_bit`).
 
 ---
 
@@ -324,6 +336,9 @@ layer's output would be the wrong one.
 - an image: `<Picture i>: ` plus an image block;
 - audio: `<Audio j>: ` alone;
 - a video: `<Video k>: ` plus one timestamped block per merged frame pair.
+
+A reference that carries sound (an audio clip, or a video passed with its soundtrack) first takes the next
+`<Audio j>: ` label, so a video's own sound is labelled just before its `<Video k>: `.
 
 The prompt follows verbatim, with no chat template.
 
@@ -486,7 +501,10 @@ This section is a partial tour. The full DAC encoder and BigVGAN decoder are `en
 - audio cannot be the only reference.
 
 It then resolves the canvas (by default 1344×768), aligns the frame count to `17n + 5`, and normalises the media:
-images to their own 2048 px short edge, videos onto 24 fps and their own canvas, audio onto 32 kHz.
+images to their own 2048 px short edge, videos onto 24 fps and their own canvas, audio onto 32 kHz. The image rule
+is the release's; `reference_resize = "match"` swaps in the one LightX2V's Turbo LoRAs were trained with: the
+reference's pixel area scaled to the canvas's, the scale capped at 1 before both axes round to multiples of 32 (so a
+512×288 image on the default canvas stays 512×288), `docs/porting-turbo.md` §3.
 
 **Accepted inputs differ.** The port accepts PIL images, uint8 numpy video `(T, H, W, 3)` and numpy audio
 `(channels, samples)`. diffusers also accepts tensors and other array layouts, and lets the caller supply their own
@@ -530,15 +548,20 @@ for audio. This is one tiny f32 configuration, not the bf16 release.
 ## 9. What is not ported, or not yet
 
 - **LoRA.** diffusers' generic MiniMax H3 LoRA loader (which routes each LoRA to `transformer` or `transformer_ref`)
-  is not ported. One specific LoRA is: HyperFlow, Video Rebirth's 8-step LoRA, with its two-time embedder and fixed
-  grid; see `docs/porting-hyperflow.md`. Its hook is `ops.plinear`: every targeted linear adds a LoRA when the weight
-  dict carries `<name>.lora_A.weight` / `.lora_B.weight`, and without them it is exactly `linear(x, p[name + ".weight"], p[name + ".bias"] if bias else
-  None)`, the call §2's code made before HyperFlow. Every `Linear` of the transformer now goes through `plinear`. A
+  is not ported. Three specific few-step adapters are: HyperFlow, Video Rebirth's 8-step LoRA, with its two-time
+  embedder and fixed grid (`docs/porting-hyperflow.md`); PAI's PDD, a LoRA plus parallel output heads
+  (`docs/porting-pdd.md`); and LightX2V's Turbo, a plain PEFT LoRA (`docs/porting-turbo.md`). Each is attached to
+  `transformer_ref` by the ref2va run script; none routes between partitions. Their hook is `ops.plinear`: a linear
+  adds a LoRA when the weight dict carries `<name>.lora_A.weight` / `.lora_B.weight` (with an optional
+  `<name>.lora_scaling`), or, for named and stacked adapters, a `<name>.lora_adapters` list naming them. Without any of
+  these it is exactly `linear(x, p[name + ".weight"], p[name + ".bias"] if bias else None)`, the call §2's code made
+  before HyperFlow. Every `Linear` of the transformer now goes through `plinear`. A
   HyperFlow file may target the attention, feed-forward and time-embedder linears only (`hyperflow.wired_shapes`) and
-  is refused if it names any other. General adapters, in diffusers' file format, are read by `h3mlx.lora`
+  is refused if it names any other. General adapters (diffusers' file format, PEFT's own state dict, and the original
+  checkpoint's names as Kohya, DiffSynth and musubi-tuner write them) are read by `h3mlx.lora`
   (`docs/porting-lora-training.md`), which does not route between `transformer` and `transformer_ref`: the caller
   attaches an adapter to the weights it means.
-- **Speedups.** Sparse attention is not ported: a dense bf16 baseline comes first. Weight quantization exists
+- **Speedups.** Sparse attention is ported (NVIDIA's Sol-Attn, `docs/porting-sol-attn.md`); dense stays the default. Weight quantization exists
   (`load.quantize_transformer`, `ops.QuantizedWeight`) and P-H3-Image's run script uses it (`--quantize`; see
   `docs/porting-p-h3-image.md`); `ref2va` and its script don't yet.
 - **Caller-supplied inputs.** diffusers accepts caller-supplied latents and tensor inputs; the port takes the input
@@ -546,7 +569,8 @@ for audio. This is one tiny f32 configuration, not the bf16 release.
 - **t2va and fl2va pipelines.** Their packers and ops are here and tested (`build_packed_sequence`); only ref2va is
   assembled end to end.
 - **Real weights.** Everything above was checked with tiny random weights and the release's configs, index, tokenizer
-  and processor. The released weights have run once end to end on an M3 Ultra (256 GB): run-001, 512×288, 124 frames, 49 calls,
-  1,014 s, with the reference image at a 512 px short edge (off-spec; the release normalises to 2048). It made a clip
-  judged coherent by eye. Quality against diffusers' own output on the same
+  and processor. The released weights first ran end to end on an M3 Ultra (256 GB) as run-001: 512×288, 124 frames,
+  49 calls, 1,014 s, with the reference image at a 512 px short edge (off-spec; the release normalises to 2048). It
+  made a clip judged coherent by eye. Many runs have followed (the README's table; the native dense and sparse A/B in
+  `docs/porting-sol-attn.md` §10). Quality against diffusers' own output on the same
   inputs is not measured.

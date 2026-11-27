@@ -3,8 +3,8 @@ Copyright 2026 the h3mlx authors
 
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 
-h3mlx is an MLX port of MiniMax H3. Parts of it are translated from, or quote, other projects. Their copyright and
-licence notices are reproduced in THIRD_PARTY_NOTICES.md, as their licences require:
+h3mlx is an MLX port of MiniMax H3, P-H3-Image and LatentSync. Parts of it are translated from, or quote, other
+projects. Their copyright and licence notices are reproduced in THIRD_PARTY_NOTICES.md, as their licences require:
 
 - diffusers (Hugging Face), Apache License 2.0: the MiniMax H3 implementation this port was translated from and is
   tested against. The modules in src/h3mlx/ that implement the transformer, scheduler, denoise loop, packing,
@@ -16,23 +16,66 @@ licence notices are reproduced in THIRD_PARTY_NOTICES.md, as their licences requ
   src/h3mlx/lora.py and src/h3mlx/train.py (modified derivatives), and docs/porting-lora-training.md quotes them.
 - HyperFlow (Video Rebirth), Apache License 2.0: the 8-step LoRA loader, two-time embedder and sigma grid, translated in
   src/h3mlx/hyperflow.py, ops.py and denoise.py (modified derivatives), transcribed in torch in tests/test_hyperflow.py
-  as oracles, and quoted in docs/porting-hyperflow.md.
+  as oracles, and quoted in docs/porting-hyperflow.md. Its Sol-Attn recipe (the dense steps and blocks, no sink) is
+  followed in src/h3mlx/sparse.py and quoted in docs/porting-sol-attn.md.
 - PEFT (Hugging Face), Apache License 2.0: its LoRA layer's scaling, initialisation, delta weight, merge and
   rank/alpha patterns are translated in src/h3mlx/lora.py and ops.py (modified derivatives); quoted in
   docs/porting-hyperflow.md and docs/porting-lora-training.md; the tests use it as an oracle.
+- MLX (Apple), MIT License: src/h3mlx/kernels/sol_attn.metal is adapted from its steel attention kernel
+  (mlx/backend/metal/kernels/steel/attn/kernels/steel_attention.h, v0.32.4): the tiles, loaders, online softmax and
+  store follow it, with its key loop replaced by Sol-Attn's two kinds of key block. src/h3mlx/sparse_metal.py copies the
+  same file's five reduction ops, and at run time inlines MLX's steel headers from the installed MLX (not included
+  here). docs/porting-sol-attn.md quotes the adapted kernel.
+- Sol-Attn (NVIDIA, NVlabs/Sana), Apache License 2.0: its Triton reference and preprocessing
+  (techniques/sparse_backends/sol_attn/triton_ref/, preprocess.py, interface.py) and NVIDIA's MiniMax H3 integration
+  (models/minimax_h3/gb200/optimized/sol_attn_h3.py), at commit 9bfca5c4, are translated in src/h3mlx/sparse.py and
+  sparse_metal.py (modified derivatives), transcribed in torch in tests/sol_attn_transcription.py as an oracle, and
+  quoted in docs/porting-sol-attn.md. scripts/sol_attn_fixtures.py installs and runs it on an NVIDIA GPU; it is not
+  included.
+- VideoX-Fun (Alibaba PAI), Apache License 2.0: its Parallel Decoding Distillation code
+  (videox_fun/utils/lora_utils_pdd.py, videox_fun/models/minimax_h3_pdd.py, commit 98fffa92): the time grid, the
+  block sampling plan, the fused parallel output heads, the LoRA update and its target matching. src/h3mlx/pdd.py
+  translates them (modified derivative) and docs/porting-pdd.md quotes them. pdd.py was checked against the inference
+  module PAI publishes beside its weights (minimax_h3_pdd.py in alibaba-pai/MiniMax-H3-Acc-LoRAs on Hugging Face, under
+  the MiniMax H3 Community License); the tests load that module from the release fixtures, and it is not included.
+- Minimax-H3-Turbo (ModelTC), Apache License 2.0: its reference sizing (resolve_reference_image_size, "match") is
+  translated in src/h3mlx/references.py (modified derivative). Its model specs are the source of src/h3mlx/turbo.py's
+  release table. docs/porting-turbo.md quotes that sizing and its LoRA loader. The tests load its scripts from the
+  release fixtures.
+- LatentSync (ByteDance), Apache License 2.0: its 1.6 inference path at commit a229c394 (the 3D UNet and its blocks, the
+  DDIM sampler, the VAE encode and decode, the Whisper feature windows, the face selection, warp and mouth paste; the
+  similarity fit in src/h3mlx/latentsync/faces.py is this port's own closed form) is translated in src/h3mlx/latentsync/
+  (modified derivatives) and quoted in docs/porting-latentsync.md and docs/latentsync/. src/h3mlx/latentsync/mask.png is
+  its latentsync/utils/mask.png, unchanged. LatentSync says parts of its code are adapted from AnimateDiff, diffusers,
+  MuseTalk and StyleSync.
+- MuseTalk (Tencent Music Entertainment Group), MIT License: LatentSync adapted its Whisper feature windows
+  (get_sliced_feature and feature2chunks in musetalk/whisper/audio2feature.py, commit db204311);
+  src/h3mlx/latentsync/audio.py translates them (modified derivative) and docs/latentsync/ quotes them.
+- Whisper (OpenAI), MIT License: src/h3mlx/latentsync/audio.py translates its audio encoder (as vendored in LatentSync)
+  and src/h3mlx/latentsync/run.py its log-mel; src/h3mlx/latentsync/mel_filters.npz is its 80-band mel filter bank
+  (assets/mel_filters.npz, as vendored in LatentSync), unchanged; docs/latentsync/ quotes its encoder.
 - mlx-vlm (Prince Canuma), MIT License: quoted in docs/porting.md and docs/porting-p-h3-image.md; it runs the
   Qwen3-VL text encoder and the P-H3-Image prompt upsampler.
 - torchaudio (PyTorch), BSD 2-Clause License: src/h3mlx/resample.py is its sinc resampler, copied verbatim, with its
   licence in that file.
 
-Also credited, with no code copied: MLX (Apple, MIT License); ComfyUI-MiniMax-H3-MLX-SolAttn (yshenaw, Apache
-License 2.0), an earlier MLX port of MiniMax H3 whose AdaLN modulation cache inspired the one in src/h3mlx/ops.py; and
-ai-toolkit (Ostris, LLC, MIT License), a third-party trainer whose MiniMax H3 and P-H3-Image model files at commit
-d6a18ad7 are the training recipe that src/h3mlx/train.py's example builder follows (read, not run, and not the model
-maker's recipe; docs/porting-lora-training.md says which steps come from it).
+Also credited, with no code or text copied: MiniMax's H3 prompt guides (docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md and
+_ref_en.md in MiniMaxAI/MiniMax-H3), which src/h3mlx/context_ir.py follows and reads at run time from the user's own
+download of the model; ComfyUI-MiniMax-H3-MLX-SolAttn (yshenaw, Apache License 2.0), an earlier MLX port of MiniMax H3
+whose AdaLN modulation cache inspired the one in src/h3mlx/ops.py; ai-toolkit (Ostris, LLC, MIT License), a third-party
+trainer whose MiniMax H3 and P-H3-Image model files at commit d6a18ad7 are the training recipe that src/h3mlx/train.py's
+example builder follows (read, not run, and not the model maker's recipe; docs/porting-lora-training.md says which steps
+come from it); and LightX2V (ModelTC, Apache License 2.0), whose Turbo LoRA configs src/h3mlx/turbo.py follows (read,
+not ported).
 
 The MiniMax H3 and P-H3-Image weights, configs, tokenizers and processors are not included. MiniMax H3 comes under the
 MiniMax H3 Community License, which has its own terms, including territory exclusions. P-H3-Image's release says per
 component (its NOTICE): the transformer, VAE, text connector and text encoder come under that same licence, the text
 encoder's Qwen3-VL-4B parts under the Apache License 2.0, and the prompt upsampler (based on Qwen3.5-9B) under the
 Apache License 2.0.
+
+The LatentSync weights are not included either: the LatentSync 1.6 checkpoint (ByteDance/LatentSync-1.6, whose model
+card gives its licence as openrail++), the Stable Diffusion VAE (stabilityai/sd-vae-ft-mse, MIT per its model card)
+and Whisper tiny (MIT, per OpenAI). Nor is the face detector: scripts/latentsync_setup.py downloads InsightFace's
+buffalo_l pack, and InsightFace states that its pretrained models "are available for non-commercial research purposes
+only".

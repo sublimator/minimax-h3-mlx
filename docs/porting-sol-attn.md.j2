@@ -1,0 +1,365 @@
+{# Porting guide: Sol-Attn (NVIDIA's training-free block-sparse attention) -> h3mlx.sparse and h3mlx.sparse_metal.
+   Render from the repo root, after committing the code it quotes:
+     projected-source render docs/porting-sol-attn.md.j2 docs/porting-sol-attn.md
+   The original sides are checkouts beside this repo, so their extracts carry GitHub permalinks:
+     ../ref-sana       github.com/NVlabs/Sana at 9bfca5c4 (the pin HyperFlow's README installs); read, not run here
+     ../ref-hyperflow  github.com/Video-Rebirth/hyperflow at 1dd2f342, as in docs/porting-hyperflow.md
+     ../ref-mlx        github.com/ml-explore/mlx at tag v0.32.4 (36969c09); its steel attention headers are
+                       byte-identical to the 0.32.4 wheel's mlx/include, which sparse_metal inlines at run time #}
+{% set SANA = '../ref-sana' %}
+{% set SA = 'techniques/sparse_backends/sol_attn' %}
+{% set H3 = 'models/minimax_h3/gb200/optimized/sol_attn_h3.py' %}
+{% set HF = '../ref-hyperflow' %}
+# Porting Sol-Attn to MLX: NVIDIA's sparse attention → `h3mlx.sparse` and a fused Metal kernel
+
+MiniMax trains and serves H3 with sparse attention, but the open release has full attention only. Its sparse
+implementation "will be released in a future update". NVIDIA's **Sol-Attn** (Li et al., 2026, arXiv 2607.24027;
+NVlabs/Sana `techniques/sparse_backends`, Apache-2.0) fills that gap. It needs no training, and HyperFlow pairs it with
+its 8-step LoRA. NVIDIA also published its own H3 integration. This guide maps both onto the port, side by side. In
+each section the original comes first, then the port, then what changed and which test ties them together. It assumes
+the main guide (`docs/porting.md`) for the transformer and the denoise loop, and `docs/porting-hyperflow.md` for the
+8-step schedule.
+
+**Why it pays on Apple silicon.** At H3's native canvas (1344×768, 158 frames: 50,266 rows), attention is about two
+thirds of a transformer step's counted FLOPs (66% at 52,560 rows, from the model operations; a count, not a
+timing). Routing H3's own activations the way Sol-Attn does leaves **27% of the
+(query block, key block) pairs exact** at τ = 1.0 (24-32% per block, the same across steps). In a microbenchmark on an
+M2 Max (random bf16 tensors, a pinned ~27% mask, the attention call alone; `scripts/bench_sol_attn.py`), the fused
+kernel here takes **0.34-0.35× the time of `mx.fast.scaled_dot_product_attention`**. What that does to a whole take
+on an M3 Ultra is §10.
+
+**Sources, pinned.**
+
+| what | where | pin |
+| --- | --- | --- |
+| the kernels and their interface (Apache-2.0) | `github.com/NVlabs/Sana`, `techniques/sparse_backends/sol_attn/` | `9bfca5c4bf35774a1d44c27b0c3c91041fb8dad0` |
+| NVIDIA's H3 integration | same repo, `models/minimax_h3/gb200/optimized/sol_attn_h3.py` | same |
+| HyperFlow's recipe (Apache-2.0) | `github.com/Video-Rebirth/hyperflow`, `src/hyperflow_h3/sol_attn.py` | `1dd2f342aba5ab51da02b62885939655e8e268da` |
+| the attention tiles the fused kernel is built on (MIT) | `github.com/ml-explore/mlx`, `mlx/backend/metal/kernels/steel/attn/` | tag `v0.32.4`, `36969c094354086e15d2a327a9c50feb20b9cf11` |
+
+**Read, not run, until fixtures land.** NVIDIA's kernels need an NVIDIA GPU (CuTe DSL on SM90+, Triton on SM80/SM89).
+So until GPU fixtures exist, the tests' oracle is `tests/sol_attn_transcription.py`: a line-by-line PyTorch reading of
+the Triton reference (§5). It shares no code with the port. `scripts/sol_attn_fixtures.py` (§9) runs the real kernel
+on a Colab GPU and saves its inputs, outputs, summaries, thresholds and routing scores. Tests then compare against
+those (`H3MLX_SOL_ATTN_FIXTURES=...`). **The fixtures have not been made yet.** One known open point waits on them
+(§2).
+
+## 1. The method
+
+Everything works per (batch, head), on blocks of 64 rows; the last block is ragged.
+
+1. **Summaries.** Each key block gets its mean `kc`, and each value block its sum `vc`.
+2. **Threshold.** Each query block gets a threshold: `mean + τ·std` of its routing score over the key blocks, in log₂
+   units. The closed form comes from the key summaries' mean and covariance: diagonal (`diag`, the default and H3's)
+   or full (`exact`).
+3. **Routing.** A key block is attended *exactly* when any of these holds:
+   - the query block's mean score against it, `mean_rows(q_row · kc_j)·scale·log₂e`, beats the threshold;
+   - it is a neighbour (|i − j| ≤ 1);
+   - it overlaps the *sink*, a contiguous key range every query keeps exact.
+4. **Attention.** One softmax per query row runs over the exact blocks' keys. Every other block contributes **one
+   token**: key `kc_j`, value `vc_j / len_j`, weighted by its length `len_j`.
+
+Step 4 is the whole approximation. A block the routing skips is not dropped. Each query row still sees it, compressed
+to its mean.
+
+## 2. Block summaries
+
+{{ code(SA + '/triton_ref/preprocess.py', function='_reduce_kv_kernel', root=SANA) }}
+
+{{ code('src/h3mlx/sparse.py', function='summarize_kv') }}
+{{ code('src/h3mlx/sparse.py', function='block_means') }}
+
+On SM90 and newer, both the CuTe kernels and the Triton forward consume the descriptor (TMA) preprocessing instead.
+It computes the same two summaries in two kernels, again with `tl.sum` on the bf16 values:
+
+{{ code(SA + '/preprocess.py', function='_reduce_kc_kernel', root=SANA) }}
+{{ code(SA + '/preprocess.py', function='_reduce_vc_kernel', root=SANA) }}
+
+The same quantities: `kc` is the block mean and `vc` the block **sum**, both stored in bf16. The forward weighs each
+summary token by a softmax term whose normaliser counts the block's length (§5), so the value it needs is the sum.
+
+**Open point: the summation precision.** Upstream calls `tl.sum` on the bf16 values. Triton appears to be
+reducing bf16 in bf16 (it widens only sub-32-bit integers); not yet confirmed here. The port, and the transcription,
+sum in float32, then round once. So the two may sit a few bf16 steps apart, more under cancellation. The fixture test
+bounds this rather than asserting equality. Its result decides whether to match Triton's rounding.
+
+## 3. Thresholds
+
+{{ code(SA + '/triton_ref/preprocess.py', function='_reduce_kc_stats_kernel', root=SANA) }}
+{{ code(SA + '/triton_ref/preprocess.py', function='_diag_threshold_kernel', root=SANA) }}
+
+{{ code('src/h3mlx/sparse.py', function='kc_moments') }}
+{{ code('src/h3mlx/sparse.py', function='diag_threshold') }}
+
+The pieces correspond directly:
+- The key summaries' per-channel mean and variance over blocks, `E[x²] − E[x]²` clamped at 0, in float32.
+- The query block's float32 centroid.
+- `mean + τ·sqrt(max(var, 0) + 1e-6)`, with the scale folded into log₂ units.
+
+The only difference is vectorisation: one MLX expression per step instead of a program per (block, batch-head).
+
+The full-covariance threshold, for completeness. H3 uses `diag`.
+
+{{ code(SA + '/triton_ref/preprocess.py', function='_compute_exact_threshold', root=SANA) }}
+{{ code(SA + '/triton_ref/preprocess.py', function='_exact_fused_threshold_kernel', root=SANA) }}
+
+{{ code('src/h3mlx/sparse.py', function='exact_threshold') }}
+
+Upstream rounds twice in bf16: the pooled query is stored in bf16, and the second-moment matrix comes from a bf16
+matmul followed by an in-place bf16 divide. The port rounds at the same two places. An unknown threshold type is
+refused everywhere, as `_validate_inputs` refuses it:
+
+{{ code('src/h3mlx/sparse.py', function='threshold_fn') }}
+
+## 4. Routing and the sink
+
+{{ code(SA + '/interface.py', function='_sink_block_range', root=SANA) }}
+
+{{ code('src/h3mlx/sparse.py', function='sink_block_range') }}
+{{ code('src/h3mlx/sparse.py', function='route_scores') }}
+{{ code('src/h3mlx/sparse.py', function='route') }}
+
+`sink_block_range` is the same arithmetic. The sink rounds outward to whole blocks, so two tokens straddling a block
+edge cover both blocks. It also validates the sink as `_validate_inputs` does: integers only, inside [0, T]. The routing score and the `exact` mask
+are the first lines of the forward's loop over key groups (§5): `tl.sum(scores, axis=0) / q_len > route_threshold`,
+or a neighbour, or the sink. The port forms the score as the float32 query-block centroid dotted with `kc`. That is
+equal in exact arithmetic to the kernel's mean of per-row dot products, and differs only in the order of the float32
+sums. So the fixture test compares routing away from a 10⁻³ margin, where either order may round a near-tie the other
+way (§9).
+
+## 5. The attention: an online softmax upstream, dense masks in the reference
+
+{{ code(SA + '/triton_ref/fwd.py', function='_forward_ptr', root=SANA) }}
+
+One Triton program per (value tile, query block, batch-head). It walks the key blocks in groups of 32. For each group,
+it first folds the *approximated* blocks into the online softmax as one token each: the probability goes times `vc`
+(the sum) into the output, and times the block's length into the normaliser. Then it walks the group's *exact* blocks
+one at a time, as flash attention does. Probabilities are rounded to bf16 before each value product.
+
+{{ code('src/h3mlx/sparse.py', function='sol_attn_reference') }}
+
+The port's reference computes the same softmax in one piece, in float32, with dense masks. For each query row:
+- logits over all T keys, masked to the row's exact blocks;
+- logits over the NT summary tokens, masked to the others, plus `log(len_j)`;
+- one softmax over both, then the value products (`v` for keys, `vc_j / len_j` for summary tokens).
+
+`len · exp(s) = exp(s + log len)` makes it the same sum as the kernel's. It is O(T²) in memory: a test oracle, not
+a path for native sizes.
+
+**The tie.** `tests/sol_attn_transcription.py` keeps the Triton kernel's structure on purpose: the 32-block groups,
+the approximate-then-exact order, `exp2`, float32 accumulators, the bf16 rounding of probabilities. That makes it a
+second formulation that shares no code with the reference:
+
+{{ code('tests/sol_attn_transcription.py', function='forward') }}
+
+`test_reference_matches_the_kernel_transcription` requires the two to make the **same routing decisions, block for
+block**, and outputs within 4·10⁻³ relative L2 (the bf16 probabilities upstream). It covers τ 0, 1 and 3, prefix,
+suffix and straddling sinks, a non-default scale, two batches, the exact threshold, and ragged tails of 1, 9, 40 and
+63 rows.
+
+## 6. The fused kernel: Sol-Attn on MLX's own attention tiles
+
+The speed comes from one Metal kernel. It is MLX's `steel_attention`
+([steel_attention.h at v0.32.4](https://github.com/ml-explore/mlx/blob/36969c094354086e15d2a327a9c50feb20b9cf11/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention.h#L295-L537),
+the kernel behind `mx.fast.scaled_dot_product_attention` for head dimension 128) with its key loop replaced by the
+two kinds of key block. Its headers are inlined from the installed wheel, so the tiles, loaders and MMA fragments are
+byte for byte the ones MLX's dense attention runs:
+
+{{ code('src/h3mlx/sparse_metal.py', function='steel_header') }}
+{{ code('src/h3mlx/sparse_metal.py', function='sol_attn_fused') }}
+
+The kernel body is `src/h3mlx/kernels/sol_attn.metal`. Each threadgroup holds 32 query rows of one head, inside one
+64-row routing block. So every routing decision is the same for all its threads, and the barriers inside the
+data-dependent branches are uniform:
+
+{{ code('src/h3mlx/kernels/sol_attn.metal', marker='tile-setup', extractor='text') }}
+
+The 32 query rows load once, with steel's bounds-checked load on the last, short tile:
+
+{{ code('src/h3mlx/kernels/sol_attn.metal', marker='q-load', extractor='text') }}
+
+Scores for the 16 keys (or summary tokens) in threadgroup memory, as steel computes them:
+
+{{ code('src/h3mlx/kernels/sol_attn.metal', marker='scores', extractor='text') }}
+
+The online softmax step. It is steel's, with two additions. A masked column contributes nothing, even when a whole
+group is masked: steel never meets that case, because its mask always leaves a column. And for summary tokens the
+normaliser counts each column `len_j` times while the value product uses the unweighted probability, exactly as
+`_forward_ptr` does:
+
+{{ code('src/h3mlx/kernels/sol_attn.metal', marker='accumulate', extractor='text') }}
+
+Columns are masked to `finite_min` before the softmax: summary tokens of exact blocks and past the last block, and
+keys past T in the last block:
+
+{{ code('src/h3mlx/kernels/sol_attn.metal', marker='mask-columns', extractor='text') }}
+
+Pass one, the approximated blocks, 16 summary tokens at a time (upstream groups 32):
+
+{{ code('src/h3mlx/kernels/sol_attn.metal', marker='summary-pass', extractor='text') }}
+
+Pass two, the exact blocks: steel's tile loop over each routed block's 64 keys, 16 at a time. The ragged last block
+is masked by `load_safe` and the column mask:
+
+{{ code('src/h3mlx/kernels/sol_attn.metal', marker='exact-pass', extractor='text') }}
+
+Normalise and store, with steel's bounds-checked store on the last tile:
+
+{{ code('src/h3mlx/kernels/sol_attn.metal', marker='store', extractor='text') }}
+
+**What differs from upstream.**
+- *Probabilities stay float32 in the value products.* The kernel uses steel's tiles with `WN = 1`, which compute in
+  float32 (bf16 loads widened); Triton rounds probabilities to bf16. So the kernel sits closer to the float32
+  reference than Triton does.
+- *Pass order.* All summary tokens first, then all exact blocks, rather than interleaved per group of 32. The online
+  softmax does not depend on order in exact arithmetic; in float32 the rescaling order differs slightly.
+- *Tile sizes.* 32 query rows per threadgroup instead of 64, and 16 keys per tile, as steel runs head dim 128.
+- *Masked scores.* Masked scores are `finite_min`, not −∞, as in steel.
+
+**Rows the caller overwrites are skipped.** `first_query_row` skips whole 32-row tiles before it; the H3 policy uses
+this for its dense prefix (§8).
+
+**Tests** (`tests/test_sparse_metal.py`). Against the float32 reference: within 5·10⁻⁴ relative L2, and elementwise
+within `rtol=2⁻⁷, atol=2·10⁻³`, on eleven cases like §5's: τ 0, 1 and 3; prefix, suffix and straddling sinks; two
+batches; a non-default scale; the exact threshold; tails of 1, 9, 40 and 63 rows; and 31 rows, fewer than one tile.
+Also a pinned mask with an all-exact summary group and a fully dense query block, the skip, and a refusal of what it
+can't run. Fully routed, it matches dense attention. The input contract is tested in `tests/test_sparse.py`: the
+wrapper refuses q, k, v of different shapes before anything reaches Metal, as `_validate_inputs` does, and a routing
+mask that isn't a bool (B, NQ, NK, H) array (upstream has no public mask override; ours exists for tests).
+
+## 7. A slower path from MLX ops, kept for checking
+
+{{ code('src/h3mlx/sparse.py', function='sol_attn_gathered') }}
+
+Before the kernel existed, this path ran Sol-Attn at native size from MLX ops alone. For each (batch, head, query
+block), it gathers the exact blocks' keys next to every summary token, then hands them to MLX's dense attention with
+an additive mask. It is correct, but slower than dense: the gathers cost more than the skipped work. The additive mask
+must be bf16, so the log-length weights are rounded, by up to 1.6% on a ragged last block (documented, and a test
+bounds it). It stays as an independent second implementation, compared against the kernel's own outputs when
+fixtures exist, and selectable with `--sparse-kernel gathered`.
+
+## 8. The H3 policy: which calls, blocks and rows go sparse
+
+NVIDIA's integration decides per call:
+
+{{ code(H3, function='H3SparseAttention._sink_range', root=SANA) }}
+{{ code(H3, function='H3SparseAttention._declined', root=SANA) }}
+{{ code(H3, function='H3SparseAttention.__call__', root=SANA) }}
+{{ code(H3, function='_target_video_start', root=SANA) }}
+
+HyperFlow's recipe, the one its README validates (video PSNR ≈ 23 dB and audio cosine 0.88 against dense):
+
+{{ code('src/hyperflow_h3/sol_attn.py', struct='SolAttnRecipe', root=HF) }}
+{{ code('src/hyperflow_h3/sol_attn.py', function='HyperFlowSolAttnProcessor.use_sparse', root=HF) }}
+
+The port's policy covers both:
+
+{{ code('src/h3mlx/sparse.py', function='generated_video_start') }}
+{{ code('src/h3mlx/sparse.py', function='H3SparseAttention.__init__') }}
+{{ code('src/h3mlx/sparse.py', function='H3SparseAttention.begin_call') }}
+{{ code('src/h3mlx/sparse.py', function='H3SparseAttention.attend_for') }}
+{{ code('src/h3mlx/sparse.py', function='H3SparseAttention._sparse') }}
+
+| | NVIDIA's H3 integration | HyperFlow's recipe | the port |
+| --- | --- | --- | --- |
+| dense calls | first 10 of 50 | first 2 of 8 | `dense_steps`: 2 with HyperFlow, 10 otherwise |
+| dense blocks | first 2 | blocks 0 and 1 | `dense_layers=2` |
+| τ, threshold | 1.0, diag | 1.0, diag | 1.0, diag |
+| exact key sink | every row before the generated video (`prefix`), or the text rows (`text`) | none | `sink_mode`: `prefix` (default), `text`, `none` |
+| sink rows' own queries | recomputed densely | sparse like the rest | as NVIDIA (`prefix`, `text`); sparse (`none`) |
+
+The default is therefore **NVIDIA's prefix policy with HyperFlow's schedule**. `--sparse-sink none` with `--hyperflow`
+runs HyperFlow's routing policy and schedule (without `--hyperflow` the dense calls default to NVIDIA's 10). It is the
+same policy, not the same numbers: the kernel keeps its probabilities in float32 where Triton rounds them to bf16
+(§6), the port accumulates the summaries in float32 before storing them in bf16 (upstream's accumulator is the open
+question in §2), and `dense_layers` counts the first N blocks where HyperFlow takes any index tuple ((0, 1) is the
+same). Unless the generated
+video starts inside the sequence, NVIDIA's policies (`prefix`, `text`) run dense, as `_declined` does whatever the
+sink. HyperFlow's processor has no such check, so `none` stays sparse on step and block alone. Under the prefix policy, the generated audio rows sit in the prefix, so their attention stays dense.
+NVIDIA chose this after "one prompt whose picture scored best of its set while its dialogue fell apart".
+
+**Departures from NVIDIA.**
+- *The step.* The step comes from `denoise` (`begin_call(i, n, layout)` before each call), not inferred from the
+  timestep's direction, which NVIDIA's comments show was its own source of bugs.
+- *The prefix.* The prefix comes from the layout (`video_indices[num_condition_video_rows]`). NVIDIA's contiguity rule
+  lands on the references' first row when no audio is generated, because the generated video then directly follows
+  them (`test_the_prefix_comes_from_the_layout_even_without_generated_audio`).
+- *No gate.* There is no per-shape correctness gate against dense on the real tensors. The equivalent here is
+  offline: a fully routed policy run must reproduce dense within 10⁻³ relative L2 on the saved latent rows
+  (`test_run_script_with_sparse_attention`; one run measured 3.4·10⁻⁵ on video and 0 on audio).
+
+**Wiring.** `dit_forward` takes `attend_for(i)` for transformer block i; the token refiner keeps dense attention:
+
+{{ code('src/h3mlx/ops.py', marker='adaln-rows-and-blocks') }}
+
+`denoise(..., attention=)` calls `begin_call` before each model call:
+
+{{ code('src/h3mlx/denoise.py', marker='sparse-hook') }}
+
+`ref2va(..., attention=)` passes the policy
+through, and `scripts/run_ref2va.py --sparse` builds it: `--sparse-tau`, `--sparse-thresh`, `--sparse-dense-steps`,
+`--sparse-dense-layers`, `--sparse-sink`, `--sparse-kernel`. Each sparse step logs its blocks and mean density in
+`run.json`. That step's TFLOP/s is dense-equivalent: the dense FLOP count over its time.
+
+With an all-dense policy, `denoise` is bit-identical to `denoise` without one
+(`test_denoise_with_an_all_dense_policy_is_the_dense_denoise_bit_for_bit`). The same holds for `dit_forward` with
+`attend_for` returning `attention` (`test_dit_forward_attend_for_reaches_every_block_and_only_the_blocks`).
+
+## 9. Tests and fixtures
+
+| oracle | tests | what it pins |
+| --- | --- | --- |
+| the Triton transcription (§5) | `test_sparse.py`: summaries, thresholds, `reference_matches_the_kernel_transcription`, fully routed = dense, ragged tail | the maths, block-for-block routing |
+| the float32 reference | `test_sparse_metal.py`, `test_gathered_*`, the policy tests | the kernel and the gathered path |
+| dense attention | fully routed controls at every level, up to `run_ref2va` | nothing lost when everything routes exact |
+| NVIDIA's kernel on a GPU | `test_fixtures_are_complete`, `test_summaries_thresholds_and_scores_match_the_kernel`, `test_routing_and_outputs_match_the_kernel` | the real thing; **pending the Colab run** |
+
+The fixture script runs NVIDIA's Triton forward on every setting (required), and the CuTe dispatch where the GPU has
+it (optional, after the required work). It records the preprocessing each forward consumed, thresholds at τ 0 and 1
+(the mean and the spread), and every pair's routing score. Unless every required result is present and finite it
+still writes the file, as a diagnostic marked incomplete, and exits 1; the notebook then declines the download. The cases cover ragged tails of 0, 1, 4, 9, 28 and 40 rows, two batches with different distributions, a
+non-default scale, sinks at the start, at the end and straddling block edges, both threshold types, and high-τ
+settings that must leave far blocks approximated:
+
+{{ code('scripts/sol_attn_fixtures.py', function='standard_settings') }}
+{{ code('scripts/sol_attn_fixtures.py', var='CASES') }}
+
+`scripts/sol_attn_fixtures.ipynb` (built by `scripts/build_sol_attn_notebook.py`) runs the script unchanged on Colab.
+It checks the embedded script's sha256, preflights the kernel in a fresh interpreter, and downloads only a complete
+file.
+
+The two tests that compare against the archive:
+
+{{ code('tests/test_sparse.py', function='test_summaries_thresholds_and_scores_match_the_kernel') }}
+{{ code('tests/test_sparse.py', function='test_routing_and_outputs_match_the_kernel') }}
+
+**A dry run before Colab.** `tests/test_sol_attn_fixtures_dry.py` runs the fixture script on CPU against a stand-in
+`sol_attn` (the transcription behind NVIDIA's function signatures), then runs the three fixture tests on that archive.
+It says nothing about NVIDIA's kernel, and it covers only the CPU pointer path (the stand-in supplies neither the TMA
+preprocessing nor CuTe). It proves that path through the script and the tests runs and that they agree on the
+archive's layout, including the keys required by each test. A dry-run archive is marked as one, and every fixture test refuses it (`load_fixtures`).
+
+## 10. Measurements
+
+- **Routing density on H3's own activations** (M3 Ultra, native 1344×768, 158 frames, 50,266 rows, three calls, 150
+  block records; a probe that wraps the dense run without changing it). Exact pairs, mean over all blocks and calls, at τ 0.7 / 1.0 / 1.3 / 1.6 / 2.0: 33.6% / 27.4% / 22.4% / 18.5% /
+  14.8%. Per block 24-32% at τ 1.0, highest in blocks 0-1; the three calls agree to 0.002. The probe's sink was the
+  text and reference rows (37 blocks); the prefix policy also sinks the generated audio rows (about 8 more blocks,
+  roughly +1% density).
+- **The kernel alone** (`scripts/bench_sol_attn.py`; M2 Max, MLX 0.32.4, 8 heads, random bf16, a pinned mask of
+  ~27% plus the neighbour band, warm, wall time per call). The pinned mask leaves out the thresholds and routing (MLX
+  ops before the launch) and the policy's dense prefix rows; the block summaries are included (the wrapper computes
+  them on every call, for the summary tokens). The takes below include everything. Against `mx.fast.scaled_dot_product_attention`: 0.354× at
+  12,060 rows (33 vs 94 ms), 0.352× at 24,048 (126 vs 357 ms), 0.341× at 50,266 (516 vs 1,516 ms).
+- **Takes on an M3 Ultra** (a take reusing a reference audio track, seed 1, HyperFlow; only `--sparse` added; dense
+  baselines at the
+  commit before the port):
+
+| take | sparse path | luma PSNR vs dense | audio cosine | time per call after the dense calls |
+| --- | --- | --- | --- | --- |
+| 512×288 | gathered (110 GB cap; the baseline had 120) | 24.0 dB (min 20.4) | 0.9998 | 58.5 s vs 30.0 s (0.51×) |
+| 512×288 | fused | 24.2 dB (min 21.9) | 0.9998 | 28.4 s vs 30.0 s (1.06×; attention is a small share at this size, 43% exact) |
+| 1344×768 | fused | 27.6 dB (min 25.0) | 0.9997 | 217.2 s vs 352.4 s (1.62×): the whole take 50.3 → 36.7 min (denoise 2,823 → 2,010 s); peak process memory the same (71.3 GB), as is the peak MLX allocation (86.3 GB, in the denoise) |
+
+PSNR here runs from 24 dB (288p) to 27.6 dB (native); HyperFlow reports about 23 dB for its recipe. It says the pixels differ, not which take is
+better: that call is made by eye, and on a clip with more motion than a front-on portrait.
